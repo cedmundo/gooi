@@ -147,7 +147,7 @@ func (b *Box) stretchPass() {
 		// how many children will need space
 		if child.LineResize == ResizeStretch {
 			stretchedChildren += 1
-			remainingSpace -= b.Gap / 2
+			remainingSpace -= b.Gap
 		} else {
 			// how much space (fixed) children are taking
 			if child.Flow == FlowHorizontal {
@@ -156,6 +156,11 @@ func (b *Box) stretchPass() {
 				remainingSpace -= child.Size.Y + b.Gap
 			}
 		}
+	}
+
+	// Remove last gap
+	if len(b.Children) > 0 {
+		remainingSpace += b.Gap
 	}
 
 	// get the total distributed space dividing the remaining space by stretched children
@@ -273,53 +278,55 @@ func (b *Box) MeasureLayout() {
 
 func makeUI() *Box {
 	a := &Box{
-		Color:    Color{R: 50, G: 50, B: 50, A: 255},
-		MinSize:  Vec2i{X: 30, Y: 30},
-		Flow:     FlowHorizontal,
-		Children: []*Box{},
+		Color:      Color{R: 50, G: 50, B: 50, A: 255},
+		MinSize:    Vec2i{X: 30, Y: 30},
+		Flow:       FlowHorizontal,
+		LineResize: ResizeStretch,
+		Children:   []*Box{},
 	}
 
-	/*b := &Box{
-		Color:     Color{R: 50, G: 50, B: 50, A: 255},
-		MinSize:   Vec2i{X: 30, Y: 30},
-		Flow:      FlowHorizontal,
-		LineAlign: AlignStretch,
-		Children:  []*Box{},
+	b := &Box{
+		Color:      Color{R: 50, G: 50, B: 50, A: 255},
+		MinSize:    Vec2i{X: 30, Y: 30},
+		Flow:       FlowHorizontal,
+		LineResize: ResizeStretch,
+		Children:   []*Box{},
 	}
 
 	c := &Box{
-		Color:     Color{R: 50, G: 50, B: 50, A: 255},
-		MinSize:   Vec2i{X: 30, Y: 30},
-		Flow:      FlowHorizontal,
-		LineAlign: AlignStretch,
-		Children:  []*Box{},
-	}*/
+		Color:      Color{R: 50, G: 50, B: 50, A: 255},
+		MinSize:    Vec2i{X: 30, Y: 30},
+		Flow:       FlowHorizontal,
+		LineResize: ResizeStretch,
+		Children:   []*Box{},
+	}
 
 	d := &Box{
-		Color:    Color{R: 50, G: 50, B: 50, A: 255},
-		MinSize:  Vec2i{X: 30, Y: 30},
-		Flow:     FlowHorizontal,
-		Children: []*Box{},
+		Color:      Color{R: 50, G: 50, B: 50, A: 255},
+		MinSize:    Vec2i{X: 30, Y: 30},
+		Flow:       FlowHorizontal,
+		LineResize: ResizeStretch,
+		Children:   []*Box{},
 	}
 
 	container := &Box{
 		Color: Color{R: 40, G: 40, B: 40, A: 255},
-		// MinSize:     Vec2i{X: 100, Y: 100},
+		// MinSize:     Vec2i{X: 200, Y: 200},
 		Flow:        FlowHorizontal,
-		LineAlign:   AlignEnd,
-		CrossAlign:  AlignEnd,
+		LineAlign:   AlignStart,
+		CrossAlign:  AlignStart,
 		LineResize:  ResizeStretch,
 		CrossResize: ResizeStretch,
 		Padding:     Rect4i{Top: 10, Left: 10, Right: 10, Bottom: 10},
 		Gap:         10,
-		Children:    []*Box{a, d},
+		Children:    []*Box{a, b, c, d},
 	}
 
 	root := &Box{
 		Color:    Color{R: 30, G: 30, B: 30, A: 255},
 		Flow:     FlowVertical,
 		MinSize:  Vec2i{X: 500, Y: 500},
-		Padding:  Rect4i{Top: 20, Bottom: 20, Left: 20, Right: 20},
+		Padding:  Rect4i{Top: 10, Bottom: 10, Left: 10, Right: 10},
 		Children: []*Box{container},
 	}
 	return root
