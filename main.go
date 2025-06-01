@@ -9,6 +9,7 @@ import (
 
 type FlowDirection string
 type Alignment string
+type ResizeMode string
 
 type Color struct {
 	R uint8
@@ -30,16 +31,18 @@ type Rect4i struct {
 }
 
 type Box struct {
-	Color      Color
-	Flow       FlowDirection
-	Gap        int
-	Position   Vec2i
-	Size       Vec2i
-	MinSize    Vec2i
-	Padding    Rect4i
-	LineAlign  Alignment
-	CrossAlign Alignment
-	Children   []*Box
+	Color       Color
+	Flow        FlowDirection
+	Gap         int
+	Position    Vec2i
+	Size        Vec2i
+	MinSize     Vec2i
+	Padding     Rect4i
+	LineAlign   Alignment
+	CrossAlign  Alignment
+	LineResize  ResizeMode
+	CrossResize ResizeMode
+	Children    []*Box
 }
 
 const (
@@ -48,10 +51,14 @@ const (
 )
 
 const (
-	AlignStart   Alignment = "start"
-	AlignCenter            = "center"
-	AlignEnd               = "end"
-	AlignStretch           = "stretch"
+	AlignStart  Alignment = "start"
+	AlignCenter           = "center"
+	AlignEnd              = "end"
+)
+
+const (
+	ResizeFitContent ResizeMode = "fit"
+	ResizeStretch               = "stretch"
 )
 
 func (c *Color) String() string {
@@ -89,24 +96,36 @@ func (b *Box) Render(renderer *sdl.Renderer) {
 
 func (b *Box) measureFixedSizesPass() {
 	var measure Vec2i
+
+	// measure each child with gap
 	for _, child := range b.Children {
 		child.measureFixedSizesPass()
 
 		if b.Flow == FlowHorizontal {
-			measure.X += child.Size.X
+			measure.X += child.Size.X + b.Gap
 			if child.Size.Y > measure.Y {
 				measure.Y = child.Size.Y
 			}
 		} else {
-			measure.Y += child.Size.Y
+			measure.Y += child.Size.Y + b.Gap
 			if child.Size.X > measure.X {
 				measure.X = child.Size.X
 			}
 		}
 	}
 
+	// add parent paddings
 	measure.X += b.Padding.Left + b.Padding.Right
 	measure.Y += b.Padding.Top + b.Padding.Bottom
+
+	// remove latest gap
+	if len(b.Children) > 0 {
+		if b.Flow == FlowHorizontal {
+			measure.X -= b.Gap
+		} else {
+			measure.Y -= b.Gap
+		}
+	}
 
 	b.Size.X = max(b.MinSize.X, measure.X)
 	b.Size.Y = max(b.MinSize.Y, measure.Y)
@@ -115,6 +134,8 @@ func (b *Box) measureFixedSizesPass() {
 func (b *Box) stretchPass() {
 	var stretchedChildren int
 	var remainingSpace int
+
+	// remove container padding
 	if b.Flow == FlowHorizontal {
 		remainingSpace = b.Size.X - (b.Padding.Left + b.Padding.Right)
 	} else {
@@ -124,14 +145,15 @@ func (b *Box) stretchPass() {
 	// calculate remainingSpace by subtracting the sizes of children
 	for _, child := range b.Children {
 		// how many children will need space
-		if child.LineAlign == AlignStretch {
+		if child.LineResize == ResizeStretch {
 			stretchedChildren += 1
+			remainingSpace -= b.Gap / 2
 		} else {
 			// how much space (fixed) children are taking
 			if child.Flow == FlowHorizontal {
-				remainingSpace -= child.Size.X
+				remainingSpace -= child.Size.X + b.Gap
 			} else {
-				remainingSpace -= child.Size.Y
+				remainingSpace -= child.Size.Y + b.Gap
 			}
 		}
 	}
@@ -146,7 +168,7 @@ func (b *Box) stretchPass() {
 	// 2.set the sizes of the stretched children to parent size on cross
 	for _, child := range b.Children {
 		// stretch children on line
-		if child.LineAlign == AlignStretch {
+		if child.LineResize == ResizeStretch {
 			if b.Flow == FlowHorizontal {
 				child.Size.X = max(distributedSpace, child.MinSize.X)
 			} else {
@@ -155,7 +177,7 @@ func (b *Box) stretchPass() {
 		}
 
 		// stretch children on cross line (parpendicular to flow)
-		if child.CrossAlign == AlignStretch {
+		if child.CrossResize == ResizeStretch {
 			if b.Flow == FlowHorizontal {
 				child.Size.Y = b.Size.Y - (b.Padding.Top + b.Padding.Bottom)
 			} else {
@@ -172,48 +194,71 @@ func (b *Box) measurePositionsPass() {
 	var parentOffset Vec2i
 	var childrenSize Vec2i
 	for _, child := range b.Children {
-		childrenSize.X += child.Size.X
-		childrenSize.Y += child.Size.Y
+		if b.Flow == FlowHorizontal {
+			childrenSize.X += child.Size.X + b.Gap
+			if childrenSize.Y < child.Size.Y {
+				childrenSize.Y = child.Size.Y
+			}
+		} else {
+			childrenSize.Y += child.Size.Y + b.Gap
+			if childrenSize.X < child.Size.X {
+				childrenSize.X = child.Size.X
+			}
+		}
+	}
+
+	// remove latest gap
+	if len(b.Children) > 0 {
+		if b.Flow == FlowHorizontal {
+			childrenSize.X -= b.Gap
+		} else {
+			childrenSize.Y -= b.Gap
+		}
 	}
 
 	if b.Flow == FlowHorizontal {
 		if b.LineAlign == AlignEnd {
-			parentOffset.X = b.Size.X - childrenSize.X
+			parentOffset.X = b.Size.X - childrenSize.X - b.Padding.Right
 		} else if b.LineAlign == AlignCenter {
 			parentOffset.X = b.Size.X/2 - childrenSize.X/2
+		} else {
+			parentOffset.X = b.Padding.Left
 		}
 
 		if b.CrossAlign == AlignEnd {
-			parentOffset.Y = b.Size.Y - childrenSize.Y
+			parentOffset.Y = b.Size.Y - childrenSize.Y - b.Padding.Bottom
 		} else if b.CrossAlign == AlignCenter {
 			parentOffset.Y = b.Size.Y/2 - childrenSize.Y/2
+		} else {
+			parentOffset.Y = b.Padding.Top
 		}
 	} else {
 		if b.LineAlign == AlignEnd {
-			parentOffset.Y = b.Size.Y - childrenSize.Y
+			parentOffset.Y = b.Size.Y - childrenSize.Y - b.Padding.Bottom
 		} else if b.LineAlign == AlignCenter {
 			parentOffset.Y = b.Size.Y/2 - childrenSize.Y/2
+		} else {
+			parentOffset.Y = b.Padding.Top
 		}
 
 		if b.CrossAlign == AlignEnd {
-			parentOffset.X = b.Size.X - childrenSize.X
+			parentOffset.X = b.Size.X - childrenSize.X - b.Padding.Right
 		} else if b.CrossAlign == AlignCenter {
 			parentOffset.X = b.Size.X/2 - childrenSize.X/2
+		} else {
+			parentOffset.X = b.Padding.Left
 		}
 	}
-
-	parentOffset.X += b.Padding.Left
-	parentOffset.Y += b.Padding.Top
 
 	for _, child := range b.Children {
 		if b.Flow == FlowHorizontal {
 			child.Position.X = b.Position.X + parentOffset.X + siblingOffset
 			child.Position.Y = b.Position.Y + parentOffset.Y
-			siblingOffset += child.Size.X
+			siblingOffset += child.Size.X + b.Gap
 		} else {
 			child.Position.Y = b.Position.Y + parentOffset.Y + siblingOffset
 			child.Position.X = b.Position.X + parentOffset.X
-			siblingOffset += child.Size.Y
+			siblingOffset += child.Size.Y + b.Gap
 		}
 
 		child.measurePositionsPass()
@@ -234,14 +279,23 @@ func makeUI() *Box {
 		Children: []*Box{},
 	}
 
-	b := &Box{
-		Color:    Color{R: 50, G: 50, B: 50, A: 255},
-		MinSize:  Vec2i{X: 30, Y: 30},
-		Flow:     FlowHorizontal,
-		Children: []*Box{},
+	/*b := &Box{
+		Color:     Color{R: 50, G: 50, B: 50, A: 255},
+		MinSize:   Vec2i{X: 30, Y: 30},
+		Flow:      FlowHorizontal,
+		LineAlign: AlignStretch,
+		Children:  []*Box{},
 	}
 
 	c := &Box{
+		Color:     Color{R: 50, G: 50, B: 50, A: 255},
+		MinSize:   Vec2i{X: 30, Y: 30},
+		Flow:      FlowHorizontal,
+		LineAlign: AlignStretch,
+		Children:  []*Box{},
+	}*/
+
+	d := &Box{
 		Color:    Color{R: 50, G: 50, B: 50, A: 255},
 		MinSize:  Vec2i{X: 30, Y: 30},
 		Flow:     FlowHorizontal,
@@ -249,13 +303,16 @@ func makeUI() *Box {
 	}
 
 	container := &Box{
-		Color:      Color{R: 40, G: 40, B: 40, A: 255},
-		MinSize:    Vec2i{X: 100, Y: 100},
-		Flow:       FlowHorizontal,
-		LineAlign:  AlignStretch,
-		CrossAlign: AlignStretch,
-		// Padding:    Rect4i{Top: 5, Left: 5, Right: 5, Bottom: 5},
-		Children: []*Box{a, b, c},
+		Color: Color{R: 40, G: 40, B: 40, A: 255},
+		// MinSize:     Vec2i{X: 100, Y: 100},
+		Flow:        FlowHorizontal,
+		LineAlign:   AlignEnd,
+		CrossAlign:  AlignEnd,
+		LineResize:  ResizeStretch,
+		CrossResize: ResizeStretch,
+		Padding:     Rect4i{Top: 10, Left: 10, Right: 10, Bottom: 10},
+		Gap:         10,
+		Children:    []*Box{a, d},
 	}
 
 	root := &Box{
