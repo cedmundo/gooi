@@ -32,22 +32,23 @@ type Rect4i struct {
 }
 
 type Box struct {
-	Name        string
-	Color       Color
-	Flow        FlowDirection
-	Gap         int
-	Position    Vec2i
-	Size        Vec2i
-	MinSize     Vec2i
-	MaxSize     Vec2i
-	ContentSize Vec2i
-	Padding     Rect4i
-	LineAlign   Alignment
-	CrossAlign  Alignment
-	LineResize  ResizeMode
-	CrossResize ResizeMode
-	Overflow    OverflowMode
-	Children    []*Box
+	Name         string
+	Color        Color
+	Flow         FlowDirection
+	Gap          int
+	Position     Vec2i
+	Size         Vec2i
+	MinSize      Vec2i
+	MaxSize      Vec2i
+	ContentSize  Vec2i
+	ScrollOffset Vec2i
+	Padding      Rect4i
+	LineAlign    Alignment
+	CrossAlign   Alignment
+	LineResize   ResizeMode
+	CrossResize  ResizeMode
+	Overflow     OverflowMode
+	Children     []*Box
 }
 
 const (
@@ -68,9 +69,12 @@ const (
 )
 
 const (
-	OverflowClip OverflowMode = "clip"
-	OverflowWrap              = "wrap"
+	OverflowClip   OverflowMode = "clip"
+	OverflowWrap                = "wrap"
+	OverflowScroll              = "scroll"
 )
+
+const scrollSpeed = 20
 
 func (c *Color) String() string {
 	return fmt.Sprintf("(%d, %d, %d, %d)", c.R, c.G, c.B, c.A)
@@ -90,7 +94,7 @@ func (b *Box) Debug(depth int) {
 		fmt.Printf("  ")
 	}
 
-	fmt.Printf(b.String())
+	fmt.Print(b.String())
 	for _, child := range b.Children {
 		child.Debug(depth + 1)
 	}
@@ -158,9 +162,16 @@ func (b *Box) measureFixedSizesPass() {
 		}
 	}
 
-	b.Size.X = max(b.MinSize.X, measure.X)
-	b.Size.Y = max(b.MinSize.Y, measure.Y)
-	b.ContentSize = b.Size
+	b.ContentSize.X = max(b.MinSize.X, measure.X)
+	b.ContentSize.Y = max(b.MinSize.Y, measure.Y)
+	b.Size = b.ContentSize
+
+	if b.MaxSize.X > 0 {
+		b.Size.X = min(b.Size.X, b.MaxSize.X)
+	}
+	if b.MaxSize.Y > 0 {
+		b.Size.Y = min(b.Size.Y, b.MaxSize.Y)
+	}
 }
 
 func (b *Box) stretchPass() {
@@ -226,18 +237,22 @@ func (b *Box) stretchPass() {
 	}
 }
 
-func (b *Box) wrapPass(parentSize Vec2i) {
-	fmt.Println(b.Name, "size", b.Size.String(), "parentSize", parentSize.String())
+func (b *Box) wrapPass() {
 	for _, child := range b.Children {
-		child.wrapPass(b.Size)
-		if child.ContentSize.X > parentSize.X {
-			fmt.Println("detected overflow on X for %s", b.String())
-		}
-
-		if child.ContentSize.Y > parentSize.Y {
-			fmt.Println("detected overflow on Y for %s", b.String())
-		}
+		child.wrapPass()
 	}
+
+	if b.ContentSize.X > b.Size.X {
+		fmt.Printf("detected overflow on X for %s", b.String())
+	}
+	if b.ContentSize.Y > b.Size.Y {
+		fmt.Printf("detected overflow on Y for %s", b.String())
+	}
+
+	maxScrollX := max(0, b.ContentSize.X-b.Size.X)
+	maxScrollY := max(0, b.ContentSize.Y-b.Size.Y)
+	b.ScrollOffset.X = min(max(b.ScrollOffset.X, 0), maxScrollX)
+	b.ScrollOffset.Y = min(max(b.ScrollOffset.Y, 0), maxScrollY)
 }
 
 func (b *Box) measurePositionsPass() {
@@ -303,12 +318,12 @@ func (b *Box) measurePositionsPass() {
 
 	for _, child := range b.Children {
 		if b.Flow == FlowHorizontal {
-			child.Position.X = b.Position.X + parentOffset.X + siblingOffset
-			child.Position.Y = b.Position.Y + parentOffset.Y
+			child.Position.X = b.Position.X + parentOffset.X + siblingOffset - b.ScrollOffset.X
+			child.Position.Y = b.Position.Y + parentOffset.Y - b.ScrollOffset.Y
 			siblingOffset += child.Size.X + b.Gap
 		} else {
-			child.Position.Y = b.Position.Y + parentOffset.Y + siblingOffset
-			child.Position.X = b.Position.X + parentOffset.X
+			child.Position.Y = b.Position.Y + parentOffset.Y + siblingOffset - b.ScrollOffset.Y
+			child.Position.X = b.Position.X + parentOffset.X - b.ScrollOffset.X
 			siblingOffset += child.Size.Y + b.Gap
 		}
 
@@ -316,10 +331,33 @@ func (b *Box) measurePositionsPass() {
 	}
 }
 
+func (b *Box) Contains(pt Vec2i) bool {
+	return pt.X >= b.Position.X && pt.X < b.Position.X+b.Size.X &&
+		pt.Y >= b.Position.Y && pt.Y < b.Position.Y+b.Size.Y
+}
+
+// FindScrollableAt returns the innermost scrollable box containing pt, or nil.
+func (b *Box) FindScrollableAt(pt Vec2i) *Box {
+	if !b.Contains(pt) {
+		return nil
+	}
+
+	for _, child := range b.Children {
+		if found := child.FindScrollableAt(pt); found != nil {
+			return found
+		}
+	}
+
+	if b.Overflow == OverflowScroll {
+		return b
+	}
+	return nil
+}
+
 func (b *Box) MeasureLayout() {
 	b.measureFixedSizesPass()
 	b.stretchPass()
-	b.wrapPass(b.Size)
+	b.wrapPass()
 	b.measurePositionsPass()
 }
 
@@ -344,7 +382,7 @@ func makeUI() *Box {
 		CrossAlign:  AlignStart,
 		LineResize:  ResizeStretch,
 		CrossResize: ResizeFitContent,
-		Overflow:    OverflowWrap,
+		Overflow:    OverflowScroll,
 		Children:    children1,
 		Padding:     Rect4i{Top: 10, Left: 10, Right: 10, Bottom: 10},
 		Gap:         10,
@@ -397,6 +435,16 @@ func main() {
 				ui.MeasureLayout()
 				//fmt.Println("================================")
 				//ui.Debug(0)
+			}
+
+			if event.Type == sdl.EVENT_MOUSE_WHEEL {
+				wheel := event.MouseWheelEvent()
+				pt := Vec2i{X: int(wheel.MouseX), Y: int(wheel.MouseY)}
+				if target := ui.FindScrollableAt(pt); target != nil {
+					target.ScrollOffset.X -= int(wheel.X) * scrollSpeed
+					target.ScrollOffset.Y -= int(wheel.Y) * scrollSpeed
+					ui.MeasureLayout()
+				}
 			}
 		}
 
