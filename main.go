@@ -467,39 +467,44 @@ func (b *Box) updateTextTexture(renderer *sdl.Renderer) {
 		wrapWidth = max(1, b.Size.X-(b.Padding.Left+b.Padding.Right))
 	}
 
-	if b.Texture != nil && b.textCache == b.Text && b.textWrapWidth == wrapWidth {
-		return // already up to date
+	if b.Texture == nil || b.textCache != b.Text || b.textWrapWidth != wrapWidth {
+		fg := sdl.Color{R: b.TextColor.R, G: b.TextColor.G, B: b.TextColor.B, A: b.TextColor.A}
+
+		var surface *sdl.Surface
+		var err error
+		if wrapWidth > 0 {
+			surface, err = b.Font.RenderTextBlendedWrapped(b.Text, fg, int32(wrapWidth))
+		} else {
+			surface, err = b.Font.RenderTextBlended(b.Text, fg)
+		}
+		if err != nil {
+			fmt.Println("failed to rasterize text for", b.Name, err)
+			return
+		}
+		defer surface.Destroy()
+
+		texture, err := renderer.CreateTextureFromSurface(surface)
+		if err != nil {
+			fmt.Println("failed to upload text texture for", b.Name, err)
+			return
+		}
+
+		if b.Texture != nil {
+			b.Texture.Destroy()
+		}
+		b.Texture = texture
+		b.textureSize = Vec2i{X: int(surface.W), Y: int(surface.H)}
+		b.textWrapWidth = wrapWidth
+		b.textCache = b.Text
 	}
 
-	fg := sdl.Color{R: b.TextColor.R, G: b.TextColor.G, B: b.TextColor.B, A: b.TextColor.A}
-
-	var surface *sdl.Surface
-	var err error
-	if wrapWidth > 0 {
-		surface, err = b.Font.RenderTextBlendedWrapped(b.Text, fg, int32(wrapWidth))
-	} else {
-		surface, err = b.Font.RenderTextBlended(b.Text, fg)
-	}
-	if err != nil {
-		fmt.Println("failed to rasterize text for", b.Name, err)
-		return
-	}
-	defer surface.Destroy()
-
-	texture, err := renderer.CreateTextureFromSurface(surface)
-	if err != nil {
-		fmt.Println("failed to upload text texture for", b.Name, err)
-		return
-	}
-
-	if b.Texture != nil {
-		b.Texture.Destroy()
-	}
-	b.Texture = texture
-	b.textureSize = Vec2i{X: int(surface.W), Y: int(surface.H)}
-	b.textWrapWidth = wrapWidth
-	b.textCache = b.Text
-
+	// This must reapply every call, not just when the texture above was freshly
+	// rasterized: measureFixedSizesPass unconditionally resets Size to the
+	// unwrapped single-line estimate at the start of every single MeasureLayout
+	// call, so skipping this on a cache hit left Size collapsed back to one
+	// line while the (unchanged, still correct) texture stayed multi-line tall -
+	// the next sibling then got positioned right after that collapsed height
+	// and painted over the lower lines of text.
 	if wrapWidth > 0 {
 		b.ContentSize.X = b.textureSize.X + b.Padding.Left + b.Padding.Right
 		b.ContentSize.Y = b.textureSize.Y + b.Padding.Top + b.Padding.Bottom
