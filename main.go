@@ -3,7 +3,9 @@ package main
 import (
 	"fmt"
 
+	"github.com/Zyko0/go-sdl3/bin/binimg"
 	"github.com/Zyko0/go-sdl3/bin/binsdl"
+	"github.com/Zyko0/go-sdl3/img"
 	"github.com/Zyko0/go-sdl3/sdl"
 	"github.com/Zyko0/go-sdl3/ttf"
 )
@@ -73,6 +75,7 @@ type Box struct {
 	AnchorY      Alignment
 	Offset       Vec2i
 	Children     []*Box
+	Texture      *sdl.Texture
 
 	// Text, if set, makes this box a text leaf: it should have no Children (mixing
 	// text and child boxes in one box isn't supported). Font must be set too - it's
@@ -86,8 +89,7 @@ type Box struct {
 	TextColor Color
 
 	// cached rasterization of Text, invalidated when Text or the wrap width changes
-	textTexture   *sdl.Texture
-	textTexSize   Vec2i
+	textureSize   Vec2i
 	textWrapWidth int
 	textCache     string
 
@@ -178,12 +180,12 @@ func (b *Box) Render(renderer *sdl.Renderer, parent *Box) {
 
 	// blit the cached text texture at its natural (rasterized) size, inset by
 	// this box's own padding - text isn't stretched to fill extra space.
-	if b.textTexture != nil {
-		renderer.RenderTexture(b.textTexture, nil, &sdl.FRect{
+	if b.Texture != nil {
+		renderer.RenderTexture(b.Texture, nil, &sdl.FRect{
 			X: float32(b.Position.X + b.Padding.Left),
 			Y: float32(b.Position.Y + b.Padding.Top),
-			W: float32(b.textTexSize.X),
-			H: float32(b.textTexSize.Y),
+			W: float32(b.textureSize.X),
+			H: float32(b.textureSize.Y),
 		})
 	}
 
@@ -258,6 +260,11 @@ func (b *Box) measureFixedSizesPass() {
 			measure.X = max(measure.X, int(w))
 			measure.Y = max(measure.Y, int(h))
 		}
+	} else if b.Texture != nil {
+		// unlike text, an image's size is already known the moment its Texture is
+		// set - no need to wait for a later pass to measure it.
+		measure.X = max(measure.X, int(b.Texture.W))
+		measure.Y = max(measure.Y, int(b.Texture.H))
 	}
 
 	// add parent paddings
@@ -453,7 +460,7 @@ func (b *Box) updateTextTexture(renderer *sdl.Renderer) {
 		wrapWidth = max(1, b.Size.X-(b.Padding.Left+b.Padding.Right))
 	}
 
-	if b.textTexture != nil && b.textCache == b.Text && b.textWrapWidth == wrapWidth {
+	if b.Texture != nil && b.textCache == b.Text && b.textWrapWidth == wrapWidth {
 		return // already up to date
 	}
 
@@ -478,17 +485,17 @@ func (b *Box) updateTextTexture(renderer *sdl.Renderer) {
 		return
 	}
 
-	if b.textTexture != nil {
-		b.textTexture.Destroy()
+	if b.Texture != nil {
+		b.Texture.Destroy()
 	}
-	b.textTexture = texture
-	b.textTexSize = Vec2i{X: int(surface.W), Y: int(surface.H)}
+	b.Texture = texture
+	b.textureSize = Vec2i{X: int(surface.W), Y: int(surface.H)}
 	b.textWrapWidth = wrapWidth
 	b.textCache = b.Text
 
 	if wrapWidth > 0 {
-		b.ContentSize.X = b.textTexSize.X + b.Padding.Left + b.Padding.Right
-		b.ContentSize.Y = b.textTexSize.Y + b.Padding.Top + b.Padding.Bottom
+		b.ContentSize.X = b.textureSize.X + b.Padding.Left + b.Padding.Right
+		b.ContentSize.Y = b.textureSize.Y + b.Padding.Top + b.Padding.Bottom
 		// text always wraps into more rows growing downward, regardless of this
 		// box's own (meaningless, for a leaf) Flow - so the axis to grow is
 		// always Y, unless the parent already claimed it via stretch.
@@ -558,6 +565,8 @@ func (b *Box) wrapPass(renderer *sdl.Renderer) {
 
 	if b.Text != "" && b.Font != nil {
 		b.updateTextTexture(renderer)
+	} else if b.Texture != nil {
+		b.textureSize = Vec2i{X: int(b.Texture.W), Y: int(b.Texture.H)}
 	}
 
 	if b.ContentSize.X > b.Size.X {
@@ -752,11 +761,13 @@ func (b *Box) measurePositionsPass() {
 
 // Destroy releases this box's cached text texture, recursively, for every box
 // in its subtree. Fonts aren't touched here: they're shared resources owned by
-// whoever loaded them, not by the boxes that reference them.
+// whoever loaded them, not by the boxes that reference them - same for a plain
+// image box's Texture, which the box only references (only a text box's
+// Texture is one it rasterized and owns itself).
 func (b *Box) Destroy() {
-	if b.textTexture != nil {
-		b.textTexture.Destroy()
-		b.textTexture = nil
+	if b.Texture != nil && b.Text != "" {
+		b.Texture.Destroy()
+		b.Texture = nil
 	}
 	for _, child := range b.Children {
 		child.Destroy()
@@ -796,7 +807,7 @@ func (b *Box) MeasureLayout(renderer *sdl.Renderer) {
 	b.measurePositionsPass()
 }
 
-func makeUI(font *ttf.Font) *Box {
+func makeUI(font *ttf.Font, happyFaceTexture *sdl.Texture) *Box {
 	// paragraph wraps to root's width and grows tall enough to fit however many
 	// lines that takes - both driven entirely by its own content, independent of
 	// its sibling below, so there's no risk of the sibling's stretch allocation
@@ -849,6 +860,12 @@ func makeUI(font *ttf.Font) *Box {
 	}
 	children1 = append(children1, cornerBadge)
 
+	iconBox := &Box{
+		Name:    "happyFace",
+		Texture: happyFaceTexture,
+	}
+	children1 = append(children1, iconBox)
+
 	a := &Box{
 		Name:        "a",
 		Color:       Color{R: 50, G: 50, B: 60, A: 255},
@@ -884,6 +901,11 @@ func main() {
 	}
 	defer ttf.CloseLibrary()
 
+	// binimg bundles an SDL3_image binary built against the exact same SDL3 core
+	// binsdl bundles above - unlike a system-installed/self-compiled
+	// libSDL3_image.so, it's guaranteed ABI-compatible with it.
+	defer binimg.Load().Unload()
+
 	if err := sdl.Init(sdl.INIT_VIDEO); err != nil {
 		panic(err)
 	}
@@ -906,7 +928,13 @@ func main() {
 	defer renderer.Destroy()
 	defer window.Destroy()
 
-	ui := makeUI(font)
+	happyFace, err := img.LoadTexture(renderer, "happy-face-icon.png")
+	if err != nil {
+		panic(err)
+	}
+	defer happyFace.Destroy()
+
+	ui := makeUI(font, happyFace)
 	defer ui.Destroy()
 	ui.MeasureLayout(renderer)
 	// ui.Debug(0)
