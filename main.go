@@ -178,15 +178,22 @@ func (b *Box) Render(renderer *sdl.Renderer, parent *Box) {
 		H: float32(b.Size.Y),
 	})
 
-	// blit the cached text texture at its natural (rasterized) size, inset by
-	// this box's own padding - text isn't stretched to fill extra space.
+	// blit the cached texture, inset by this box's own padding. A plain image
+	// box scales to fill its content box; text never does - stretching glyphs
+	// past their rasterized size warps/blurs them, so it always renders at its
+	// natural size instead.
 	if b.Texture != nil {
-		renderer.RenderTexture(b.Texture, nil, &sdl.FRect{
+		dst := &sdl.FRect{
 			X: float32(b.Position.X + b.Padding.Left),
 			Y: float32(b.Position.Y + b.Padding.Top),
 			W: float32(b.textureSize.X),
 			H: float32(b.textureSize.Y),
-		})
+		}
+		if b.Text == "" {
+			dst.W = float32(b.Size.X - b.Padding.Left - b.Padding.Right)
+			dst.H = float32(b.Size.Y - b.Padding.Top - b.Padding.Bottom)
+		}
+		renderer.RenderTexture(b.Texture, nil, dst)
 	}
 
 	for _, child := range b.Children {
@@ -863,6 +870,7 @@ func makeUI(font *ttf.Font, happyFaceTexture *sdl.Texture) *Box {
 	iconBox := &Box{
 		Name:    "happyFace",
 		Texture: happyFaceTexture,
+		MaxSize: Vec2i{X: 40, Y: 40},
 	}
 	children1 = append(children1, iconBox)
 
@@ -928,11 +936,19 @@ func main() {
 	defer renderer.Destroy()
 	defer window.Destroy()
 
-	happyFace, err := img.LoadTexture(renderer, "happy-face-icon.png")
+	happyFace, err := img.LoadTexture(renderer, "happy-sharp.svg")
 	if err != nil {
 		panic(err)
 	}
 	defer happyFace.Destroy()
+
+	// textures don't always come out of LoadTexture with alpha blending enabled
+	// (depends on the source format/loader path) - set it explicitly so
+	// transparent pixels actually composite against whatever is drawn behind
+	// them instead of rendering opaque.
+	if err := happyFace.SetBlendMode(sdl.BLENDMODE_BLEND); err != nil {
+		panic(err)
+	}
 
 	ui := makeUI(font, happyFace)
 	defer ui.Destroy()
