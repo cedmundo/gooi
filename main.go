@@ -24,6 +24,9 @@ type ResizeMode string
 // OverflowMode how to handle overflowing of an item
 type OverflowMode string
 
+// PositionMode whether a box participates in its parent's flow layout
+type PositionMode string
+
 // Color is a standard RGBA8 color
 type Color struct {
 	R uint8
@@ -64,6 +67,8 @@ type Box struct {
 	LineResize   ResizeMode
 	CrossResize  ResizeMode
 	Overflow     OverflowMode
+	PositionMode PositionMode
+	Offset       Vec2i
 	Children     []*Box
 }
 
@@ -88,6 +93,15 @@ const (
 	OverflowClip   OverflowMode = "clip"
 	OverflowWrap                = "wrap"
 	OverflowScroll              = "scroll"
+)
+
+const (
+	// PositionFlow (default) participates in the parent's flow: it consumes line-axis
+	// space, affects siblings and the parent's content size.
+	PositionFlow PositionMode = "flow"
+	// PositionAbsolute is positioned via Offset from the parent's padding-box origin,
+	// ignoring flow entirely: it doesn't consume space or affect siblings/content size.
+	PositionAbsolute = "absolute"
 )
 
 const scrollSpeed = 20
@@ -154,14 +168,30 @@ func (b *Box) Render(renderer *sdl.Renderer, parent *Box) {
 	}
 }
 
+// flowChildren returns the children that participate in flow layout, excluding
+// those with PositionMode == PositionAbsolute.
+func (b *Box) flowChildren() []*Box {
+	flow := make([]*Box, 0, len(b.Children))
+	for _, child := range b.Children {
+		if child.PositionMode != PositionAbsolute {
+			flow = append(flow, child)
+		}
+	}
+	return flow
+}
+
 func (b *Box) measureFixedSizesPass() {
 	var measure Vec2i
 
-	// curret box fixed size is equal to the children fixed sizes plus the
-	// parent declared gap between children.
 	for _, child := range b.Children {
 		child.measureFixedSizesPass()
+	}
 
+	// curret box fixed size is equal to the children fixed sizes plus the
+	// parent declared gap between children. Absolute children don't
+	// participate: they don't consume flow space.
+	flowChildren := b.flowChildren()
+	for _, child := range flowChildren {
 		if b.Flow == FlowHorizontal {
 			measure.X += child.Size.X + b.Gap
 			if child.Size.Y > measure.Y {
@@ -180,7 +210,7 @@ func (b *Box) measureFixedSizesPass() {
 	measure.Y += b.Padding.Top + b.Padding.Bottom
 
 	// remove latest gap (fence post problem)
-	if len(b.Children) > 0 {
+	if len(flowChildren) > 0 {
 		if b.Flow == FlowHorizontal {
 			measure.X -= b.Gap
 		} else {
@@ -223,7 +253,9 @@ func (b *Box) stretchPass() {
 	//		Count how many strechedChildren there are (to split the space evenly)
 	//		Substract the gaps from the remainingSpace
 	//	2 - If not, then substract their fixed sizes and the gaps.
-	for _, child := range b.Children {
+	// Absolute children are skipped: they're not stretched and don't consume space.
+	flowChildren := b.flowChildren()
+	for _, child := range flowChildren {
 		// how many children will need space
 		if child.LineResize == ResizeStretch {
 			stretchedChildren += 1
@@ -239,7 +271,7 @@ func (b *Box) stretchPass() {
 	}
 
 	// remove last gap (fence post problem)
-	if len(b.Children) > 0 {
+	if len(flowChildren) > 0 {
 		remainingSpace += b.Gap
 	}
 
@@ -251,7 +283,7 @@ func (b *Box) stretchPass() {
 
 	// 1.set the sizes of the stretched children to the distributed space on line
 	// 2.set the sizes of the stretched children to parent size on cross
-	for _, child := range b.Children {
+	for _, child := range flowChildren {
 		// stretch children on line, capped to their own MaxSize
 		if child.LineResize == ResizeStretch {
 			if b.Flow == FlowHorizontal {
@@ -269,7 +301,11 @@ func (b *Box) stretchPass() {
 				child.Size.X = clampMax(b.Size.X-(b.Padding.Left+b.Padding.Right), child.MaxSize.X)
 			}
 		}
+	}
 
+	// recurse into every child regardless of PositionMode - their own subtree
+	// still needs stretching.
+	for _, child := range b.Children {
 		child.stretchPass()
 	}
 }
@@ -350,7 +386,8 @@ func (b *Box) wrapPass() {
 	// "as wide as the available line space, as tall as all the wrapped lines
 	// stacked with gaps" - recompute it here now that every child's own Size
 	// is final, so the overflow/scroll logic below sees the real footprint.
-	if b.Overflow == OverflowWrap && len(b.Children) > 0 {
+	flowChildren := b.flowChildren()
+	if b.Overflow == OverflowWrap && len(flowChildren) > 0 {
 		var availableLine int
 		if b.Flow == FlowHorizontal {
 			availableLine = b.Size.X - (b.Padding.Left + b.Padding.Right)
@@ -358,7 +395,7 @@ func (b *Box) wrapPass() {
 			availableLine = b.Size.Y - (b.Padding.Top + b.Padding.Bottom)
 		}
 
-		lines := wrapLines(b.Children, b.Flow, availableLine, b.Gap)
+		lines := wrapLines(flowChildren, b.Flow, availableLine, b.Gap)
 
 		var maxLine, totalCross int
 		for i, line := range lines {
@@ -412,7 +449,8 @@ func axisAlignOffset(align Alignment, size, childrenSize, padNear, padFar int) i
 // applies independently within each line; CrossAlign applies to the stack of
 // lines as a whole, same as childrenSize/parentOffset does for the single-line case.
 func (b *Box) measureWrapPositionsPass() {
-	if len(b.Children) == 0 {
+	flowChildren := b.flowChildren()
+	if len(flowChildren) == 0 {
 		return
 	}
 
@@ -423,7 +461,7 @@ func (b *Box) measureWrapPositionsPass() {
 		availableLine = b.Size.Y - (b.Padding.Top + b.Padding.Bottom)
 	}
 
-	lines := wrapLines(b.Children, b.Flow, availableLine, b.Gap)
+	lines := wrapLines(flowChildren, b.Flow, availableLine, b.Gap)
 
 	var totalCross int
 	for i, line := range lines {
@@ -470,7 +508,22 @@ func (b *Box) measureWrapPositionsPass() {
 	}
 }
 
+// positionAbsoluteChild places an absolutely positioned child relative to this
+// box's padding-box origin, ignoring flow entirely: it doesn't consume space
+// from siblings and isn't affected by this box's ScrollOffset.
+func (b *Box) positionAbsoluteChild(child *Box) {
+	child.Position.X = b.Position.X + b.Padding.Left + child.Offset.X
+	child.Position.Y = b.Position.Y + b.Padding.Top + child.Offset.Y
+	child.measurePositionsPass()
+}
+
 func (b *Box) measurePositionsPass() {
+	for _, child := range b.Children {
+		if child.PositionMode == PositionAbsolute {
+			b.positionAbsoluteChild(child)
+		}
+	}
+
 	if b.Overflow == OverflowWrap {
 		b.measureWrapPositionsPass()
 		return
@@ -482,7 +535,8 @@ func (b *Box) measurePositionsPass() {
 
 	// measure the total children size after calculating their total sizes, including
 	//	the stretch distribution and the gaps.
-	for _, child := range b.Children {
+	flowChildren := b.flowChildren()
+	for _, child := range flowChildren {
 		if b.Flow == FlowHorizontal {
 			childrenSize.X += child.Size.X + b.Gap
 			if childrenSize.Y < child.Size.Y {
@@ -497,7 +551,7 @@ func (b *Box) measurePositionsPass() {
 	}
 
 	// remove latest gap (fence post problem)
-	if len(b.Children) > 0 {
+	if len(flowChildren) > 0 {
 		if b.Flow == FlowHorizontal {
 			childrenSize.X -= b.Gap
 		} else {
@@ -517,7 +571,7 @@ func (b *Box) measurePositionsPass() {
 	}
 
 	// Move each child to its position relative to its parent and its sibblings,
-	for _, child := range b.Children {
+	for _, child := range flowChildren {
 		if b.Flow == FlowHorizontal {
 			child.Position.X = b.Position.X + parentOffset.X + siblingOffset - b.ScrollOffset.X
 			child.Position.Y = b.Position.Y + parentOffset.Y - b.ScrollOffset.Y
@@ -578,6 +632,17 @@ func makeUI() *Box {
 		}
 		children1 = append(children1, item)
 	}
+
+	// badge sits on top of the wrapped grid without consuming flow space or
+	// affecting where any of the items above are placed.
+	badge := &Box{
+		Name:         "badge",
+		Color:        Color{R: 220, G: 60, B: 60, A: 255},
+		MinSize:      Vec2i{X: 24, Y: 24},
+		PositionMode: PositionAbsolute,
+		Offset:       Vec2i{X: 60, Y: 60},
+	}
+	children1 = append(children1, badge)
 
 	a := &Box{
 		Name:        "a",
