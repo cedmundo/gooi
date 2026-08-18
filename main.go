@@ -442,8 +442,18 @@ func main() {
 				wheel := event.MouseWheelEvent()
 				pt := Vec2i{X: int(wheel.MouseX), Y: int(wheel.MouseY)}
 				if target := ui.FindScrollableAt(pt); target != nil {
-					target.ScrollOffset.X -= int(wheel.X * scrollSpeed)
-					target.ScrollOffset.Y -= int(wheel.Y * scrollSpeed)
+					dx, dy := wheel.X, wheel.Y
+
+					// a box with no vertical overflow can't scroll on Y, so a
+					// plain vertical wheel gesture scrolls X instead (matches
+					// how browsers/most UI toolkits handle wheel-over-a-
+					// horizontally-scrollable-only area)
+					if target.ContentSize.Y <= target.Size.Y && target.ContentSize.X > target.Size.X {
+						dx, dy = dy, 0
+					}
+
+					target.ScrollOffset.X -= int(dx * scrollSpeed)
+					target.ScrollOffset.Y -= int(dy * scrollSpeed)
 					ui.MeasureLayout()
 				}
 			}
