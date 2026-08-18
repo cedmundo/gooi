@@ -274,10 +274,108 @@ func (b *Box) stretchPass() {
 	}
 }
 
+// wrapLines groups children into lines that fit within availableLine space on the
+// flow axis, starting a new line whenever the next child would overflow the current
+// one. A child that alone exceeds availableLine still gets its own line.
+func wrapLines(children []*Box, flow FlowDirection, availableLine, gap int) [][]*Box {
+	var lines [][]*Box
+	var current []*Box
+	var used int
+
+	for _, child := range children {
+		lineSize := child.Size.X
+		if flow != FlowHorizontal {
+			lineSize = child.Size.Y
+		}
+
+		needed := lineSize
+		if len(current) > 0 {
+			needed += gap
+		}
+
+		if len(current) > 0 && used+needed > availableLine {
+			lines = append(lines, current)
+			current = nil
+			used = 0
+			needed = lineSize
+		}
+
+		current = append(current, child)
+		used += needed
+	}
+
+	if len(current) > 0 {
+		lines = append(lines, current)
+	}
+
+	return lines
+}
+
+// lineLineSize is the total space a line's children take on the flow axis, gaps included.
+func lineLineSize(line []*Box, flow FlowDirection, gap int) int {
+	var size int
+	for i, child := range line {
+		lineSize := child.Size.X
+		if flow != FlowHorizontal {
+			lineSize = child.Size.Y
+		}
+		if i > 0 {
+			size += gap
+		}
+		size += lineSize
+	}
+	return size
+}
+
+// lineCrossSize is the largest cross-axis size among a line's children.
+func lineCrossSize(line []*Box, flow FlowDirection) int {
+	var size int
+	for _, child := range line {
+		crossSize := child.Size.Y
+		if flow != FlowHorizontal {
+			crossSize = child.Size.X
+		}
+		size = max(size, crossSize)
+	}
+	return size
+}
+
 func (b *Box) wrapPass() {
 	// tranverse children first
 	for _, child := range b.Children {
 		child.wrapPass()
+	}
+
+	// wrapping changes the content size from "one line as long as needed" to
+	// "as wide as the available line space, as tall as all the wrapped lines
+	// stacked with gaps" - recompute it here now that every child's own Size
+	// is final, so the overflow/scroll logic below sees the real footprint.
+	if b.Overflow == OverflowWrap && len(b.Children) > 0 {
+		var availableLine int
+		if b.Flow == FlowHorizontal {
+			availableLine = b.Size.X - (b.Padding.Left + b.Padding.Right)
+		} else {
+			availableLine = b.Size.Y - (b.Padding.Top + b.Padding.Bottom)
+		}
+
+		lines := wrapLines(b.Children, b.Flow, availableLine, b.Gap)
+
+		var maxLine, totalCross int
+		for i, line := range lines {
+			maxLine = max(maxLine, lineLineSize(line, b.Flow, b.Gap))
+			if i > 0 {
+				totalCross += b.Gap
+			}
+			totalCross += lineCrossSize(line, b.Flow)
+		}
+
+		if b.Flow == FlowHorizontal {
+			b.ContentSize.X = maxLine + b.Padding.Left + b.Padding.Right
+			b.ContentSize.Y = totalCross + b.Padding.Top + b.Padding.Bottom
+		} else {
+			b.ContentSize.Y = maxLine + b.Padding.Top + b.Padding.Bottom
+			b.ContentSize.X = totalCross + b.Padding.Left + b.Padding.Right
+		}
 	}
 
 	if b.ContentSize.X > b.Size.X {
@@ -309,7 +407,75 @@ func axisAlignOffset(align Alignment, size, childrenSize, padNear, padFar int) i
 	}
 }
 
+// measureWrapPositionsPass positions children across multiple lines (rows for
+// horizontal flow, columns for vertical flow) instead of a single one. LineAlign
+// applies independently within each line; CrossAlign applies to the stack of
+// lines as a whole, same as childrenSize/parentOffset does for the single-line case.
+func (b *Box) measureWrapPositionsPass() {
+	if len(b.Children) == 0 {
+		return
+	}
+
+	var availableLine int
+	if b.Flow == FlowHorizontal {
+		availableLine = b.Size.X - (b.Padding.Left + b.Padding.Right)
+	} else {
+		availableLine = b.Size.Y - (b.Padding.Top + b.Padding.Bottom)
+	}
+
+	lines := wrapLines(b.Children, b.Flow, availableLine, b.Gap)
+
+	var totalCross int
+	for i, line := range lines {
+		if i > 0 {
+			totalCross += b.Gap
+		}
+		totalCross += lineCrossSize(line, b.Flow)
+	}
+
+	var crossOffset int
+	if b.Flow == FlowHorizontal {
+		crossOffset = axisAlignOffset(b.CrossAlign, b.Size.Y, totalCross, b.Padding.Top, b.Padding.Bottom) - b.ScrollOffset.Y
+	} else {
+		crossOffset = axisAlignOffset(b.CrossAlign, b.Size.X, totalCross, b.Padding.Left, b.Padding.Right) - b.ScrollOffset.X
+	}
+
+	for _, line := range lines {
+		lineSize := lineLineSize(line, b.Flow, b.Gap)
+		lineCross := lineCrossSize(line, b.Flow)
+
+		var lineOffset int
+		if b.Flow == FlowHorizontal {
+			lineOffset = axisAlignOffset(b.LineAlign, b.Size.X, lineSize, b.Padding.Left, b.Padding.Right) - b.ScrollOffset.X
+		} else {
+			lineOffset = axisAlignOffset(b.LineAlign, b.Size.Y, lineSize, b.Padding.Top, b.Padding.Bottom) - b.ScrollOffset.Y
+		}
+
+		var siblingOffset int
+		for _, child := range line {
+			if b.Flow == FlowHorizontal {
+				child.Position.X = b.Position.X + lineOffset + siblingOffset
+				child.Position.Y = b.Position.Y + crossOffset
+				siblingOffset += child.Size.X + b.Gap
+			} else {
+				child.Position.Y = b.Position.Y + lineOffset + siblingOffset
+				child.Position.X = b.Position.X + crossOffset
+				siblingOffset += child.Size.Y + b.Gap
+			}
+
+			child.measurePositionsPass()
+		}
+
+		crossOffset += lineCross + b.Gap
+	}
+}
+
 func (b *Box) measurePositionsPass() {
+	if b.Overflow == OverflowWrap {
+		b.measureWrapPositionsPass()
+		return
+	}
+
 	var siblingOffset int
 	var parentOffset Vec2i
 	var childrenSize Vec2i
@@ -385,7 +551,9 @@ func (b *Box) FindScrollableAt(pt Vec2i) *Box {
 		}
 	}
 
-	if b.Overflow == OverflowScroll {
+	// a wrap container can still overflow its cross axis (more lines than fit),
+	// so it's scrollable too, same as a plain OverflowScroll box.
+	if b.Overflow == OverflowScroll || b.Overflow == OverflowWrap {
 		return b
 	}
 	return nil
@@ -418,8 +586,8 @@ func makeUI() *Box {
 		LineAlign:   AlignStart,
 		CrossAlign:  AlignStart,
 		LineResize:  ResizeStretch,
-		CrossResize: ResizeFitContent,
-		Overflow:    OverflowScroll,
+		CrossResize: ResizeStretch,
+		Overflow:    OverflowWrap,
 		Children:    children1,
 		Padding:     Rect4i{Top: 10, Left: 10, Right: 10, Bottom: 10},
 		Gap:         10,
