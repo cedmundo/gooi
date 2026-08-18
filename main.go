@@ -194,12 +194,16 @@ func (b *Box) measureFixedSizesPass() {
 	b.Size = b.ContentSize
 
 	// constraint the max size to the declared one
-	if b.MaxSize.X > 0 {
-		b.Size.X = min(b.Size.X, b.MaxSize.X)
+	b.Size.X = clampMax(b.Size.X, b.MaxSize.X)
+	b.Size.Y = clampMax(b.Size.Y, b.MaxSize.Y)
+}
+
+// clampMax caps size to max, unless max is 0 (unset), meaning no cap.
+func clampMax(size, max int) int {
+	if max > 0 {
+		return min(size, max)
 	}
-	if b.MaxSize.Y > 0 {
-		b.Size.Y = min(b.Size.Y, b.MaxSize.Y)
-	}
+	return size
 }
 
 func (b *Box) stretchPass() {
@@ -248,21 +252,21 @@ func (b *Box) stretchPass() {
 	// 1.set the sizes of the stretched children to the distributed space on line
 	// 2.set the sizes of the stretched children to parent size on cross
 	for _, child := range b.Children {
-		// stretch children on line
+		// stretch children on line, capped to their own MaxSize
 		if child.LineResize == ResizeStretch {
 			if b.Flow == FlowHorizontal {
-				child.Size.X = max(distributedSpace, child.MinSize.X)
+				child.Size.X = clampMax(max(distributedSpace, child.MinSize.X), child.MaxSize.X)
 			} else {
-				child.Size.Y = max(distributedSpace, child.MinSize.Y)
+				child.Size.Y = clampMax(max(distributedSpace, child.MinSize.Y), child.MaxSize.Y)
 			}
 		}
 
-		// stretch children on cross line (parpendicular to flow)
+		// stretch children on cross line (parpendicular to flow), capped to their own MaxSize
 		if child.CrossResize == ResizeStretch {
 			if b.Flow == FlowHorizontal {
-				child.Size.Y = b.Size.Y - (b.Padding.Top + b.Padding.Bottom)
+				child.Size.Y = clampMax(b.Size.Y-(b.Padding.Top+b.Padding.Bottom), child.MaxSize.Y)
 			} else {
-				child.Size.X = b.Size.X - (b.Padding.Left + b.Padding.Right)
+				child.Size.X = clampMax(b.Size.X-(b.Padding.Left+b.Padding.Right), child.MaxSize.X)
 			}
 		}
 
