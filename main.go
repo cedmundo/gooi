@@ -85,8 +85,9 @@ func (v *Vec2i) String() string {
 }
 
 func (b *Box) String() string {
-	return fmt.Sprintf("box[%s color=%s pos=%s size=%s min_size=%s max_size=%s]\n",
-		b.Name, b.Color.String(), b.Position.String(), b.Size.String(), b.MinSize.String(), b.MaxSize.String())
+	return fmt.Sprintf("box[%s color=%s pos=%s size=%s min_size=%s max_size=%s content_size=%s scroll_offset=%s]\n",
+		b.Name, b.Color.String(), b.Position.String(), b.Size.String(), b.MinSize.String(), b.MaxSize.String(),
+		b.ContentSize.String(), b.ScrollOffset.String())
 }
 
 func (b *Box) Debug(depth int) {
@@ -441,8 +442,8 @@ func main() {
 				wheel := event.MouseWheelEvent()
 				pt := Vec2i{X: int(wheel.MouseX), Y: int(wheel.MouseY)}
 				if target := ui.FindScrollableAt(pt); target != nil {
-					target.ScrollOffset.X -= int(wheel.X) * scrollSpeed
-					target.ScrollOffset.Y -= int(wheel.Y) * scrollSpeed
+					target.ScrollOffset.X -= int(wheel.X * scrollSpeed)
+					target.ScrollOffset.Y -= int(wheel.Y * scrollSpeed)
 					ui.MeasureLayout()
 				}
 			}
