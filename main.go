@@ -68,6 +68,8 @@ type Box struct {
 	CrossResize  ResizeMode
 	Overflow     OverflowMode
 	PositionMode PositionMode
+	AnchorX      Alignment
+	AnchorY      Alignment
 	Offset       Vec2i
 	Children     []*Box
 }
@@ -99,10 +101,11 @@ const (
 	// PositionFlow (default) participates in the parent's flow: it consumes line-axis
 	// space, affects siblings and the parent's content size.
 	PositionFlow PositionMode = "flow"
-	// PositionAbsolute is positioned via Offset from the parent's padding-box origin,
-	// ignoring flow entirely: it doesn't consume space or affect siblings/content size.
-	// Offset is always measured from the top-left corner - there's no equivalent of
-	// CSS's right/bottom to anchor from the opposite edge.
+	// PositionAbsolute is positioned relative to the parent's padding box, ignoring
+	// flow entirely: it doesn't consume space or affect siblings/content size. AnchorX
+	// and AnchorY pick which edge (or center) Offset is measured from - AlignStart
+	// (default) is the near edge (CSS left/top), AlignEnd is the far edge (CSS
+	// right/bottom), AlignCenter is the center.
 	PositionAbsolute = "absolute"
 )
 
@@ -511,11 +514,29 @@ func (b *Box) measureWrapPositionsPass() {
 }
 
 // positionAbsoluteChild places an absolutely positioned child relative to this
-// box's padding-box origin, ignoring flow entirely: it doesn't consume space
-// from siblings and isn't affected by this box's ScrollOffset.
+// box's padding box, ignoring flow entirely: it doesn't consume space from
+// siblings and isn't affected by this box's ScrollOffset. AnchorX/AnchorY pick
+// which edge Offset is measured from, reusing the same axisAlignOffset used to
+// align flow content - AlignStart/AlignCenter are the same as there, and
+// AlignEnd additionally flips Offset's sign so a positive value moves inward
+// from the far edge, matching CSS's right/bottom.
 func (b *Box) positionAbsoluteChild(child *Box) {
-	child.Position.X = b.Position.X + b.Padding.Left + child.Offset.X
-	child.Position.Y = b.Position.Y + b.Padding.Top + child.Offset.Y
+	x := axisAlignOffset(child.AnchorX, b.Size.X, child.Size.X, b.Padding.Left, b.Padding.Right)
+	y := axisAlignOffset(child.AnchorY, b.Size.Y, child.Size.Y, b.Padding.Top, b.Padding.Bottom)
+
+	if child.AnchorX == AlignEnd {
+		x -= child.Offset.X
+	} else {
+		x += child.Offset.X
+	}
+	if child.AnchorY == AlignEnd {
+		y -= child.Offset.Y
+	} else {
+		y += child.Offset.Y
+	}
+
+	child.Position.X = b.Position.X + x
+	child.Position.Y = b.Position.Y + y
 	child.measurePositionsPass()
 }
 
@@ -636,7 +657,8 @@ func makeUI() *Box {
 	}
 
 	// badge sits on top of the wrapped grid without consuming flow space or
-	// affecting where any of the items above are placed.
+	// affecting where any of the items above are placed. Anchored top-left (the
+	// default), so Offset is measured inward from the top-left corner.
 	badge := &Box{
 		Name:         "badge",
 		Color:        Color{R: 220, G: 60, B: 60, A: 255},
@@ -645,6 +667,19 @@ func makeUI() *Box {
 		Offset:       Vec2i{X: 60, Y: 60},
 	}
 	children1 = append(children1, badge)
+
+	// cornerBadge is anchored to the bottom-right corner instead, to exercise
+	// AnchorX/AnchorY: Offset is measured inward from that far edge.
+	cornerBadge := &Box{
+		Name:         "cornerBadge",
+		Color:        Color{R: 60, G: 160, B: 220, A: 255},
+		MinSize:      Vec2i{X: 24, Y: 24},
+		PositionMode: PositionAbsolute,
+		AnchorX:      AlignEnd,
+		AnchorY:      AlignEnd,
+		Offset:       Vec2i{X: 10, Y: 10},
+	}
+	children1 = append(children1, cornerBadge)
 
 	a := &Box{
 		Name:        "a",
