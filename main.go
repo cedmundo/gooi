@@ -7,11 +7,24 @@ import (
 	"github.com/Zyko0/go-sdl3/sdl"
 )
 
+/* Notes:
+- Term "cross" refers to items that are perpendicular to direction
+- Term "line" refers to items that are parallel to direction
+*/
+
+// FlowDirection either vertical or horizontal
 type FlowDirection string
+
+// Alignment of the child content
 type Alignment string
+
+// ResizeMode directive to change the behaviour of a box
 type ResizeMode string
+
+// OverflowMode how to handle overflowing of an item
 type OverflowMode string
 
+// Color is a standard RGBA8 color
 type Color struct {
 	R uint8
 	G uint8
@@ -19,11 +32,13 @@ type Color struct {
 	A uint8
 }
 
+// Vec2i is a standard 2D vector of integers
 type Vec2i struct {
 	X int
 	Y int
 }
 
+// Rect4i is a standard 2D box of intergers
 type Rect4i struct {
 	Top    int
 	Bottom int
@@ -31,6 +46,7 @@ type Rect4i struct {
 	Right  int
 }
 
+// Box is a tree element which can be transformed and rendered, they look like boxes on screen.
 type Box struct {
 	Name         string
 	Color        Color
@@ -101,7 +117,12 @@ func (b *Box) Debug(depth int) {
 	}
 }
 
+// Render renders a rect on screen then tranverses children.
+//
+//	After rending current box, the children are then rendered on top of it,
+//	a clip rect is also set so the overflow content is hidden.
 func (b *Box) Render(renderer *sdl.Renderer, parent *Box) {
+	// draw current box
 	renderer.SetDrawColor(b.Color.R, b.Color.G, b.Color.B, b.Color.A)
 	renderer.RenderFillRect(&sdl.FRect{
 		X: float32(b.Position.X),
@@ -109,18 +130,21 @@ func (b *Box) Render(renderer *sdl.Renderer, parent *Box) {
 		W: float32(b.Size.X),
 		H: float32(b.Size.Y),
 	})
-
 	for _, child := range b.Children {
+		// set clip of the current box dimensions to children
 		renderer.SetClipRect(&sdl.Rect{
 			X: int32(b.Position.X),
 			Y: int32(b.Position.Y),
 			W: int32(b.Size.X),
 			H: int32(b.Size.Y),
 		})
+		// render children
 		child.Render(renderer, b)
 	}
 
 	if parent != nil {
+		// restore the clip to the parent's one so the sibblings can render
+		// using the same clip as current box
 		renderer.SetClipRect(&sdl.Rect{
 			X: int32(parent.Position.X),
 			Y: int32(parent.Position.Y),
@@ -133,7 +157,8 @@ func (b *Box) Render(renderer *sdl.Renderer, parent *Box) {
 func (b *Box) measureFixedSizesPass() {
 	var measure Vec2i
 
-	// measure each child with gap
+	// curret box fixed size is equal to the children fixed sizes plus the
+	// parent declared gap between children.
 	for _, child := range b.Children {
 		child.measureFixedSizesPass()
 
@@ -154,7 +179,7 @@ func (b *Box) measureFixedSizesPass() {
 	measure.X += b.Padding.Left + b.Padding.Right
 	measure.Y += b.Padding.Top + b.Padding.Bottom
 
-	// remove latest gap
+	// remove latest gap (fence post problem)
 	if len(b.Children) > 0 {
 		if b.Flow == FlowHorizontal {
 			measure.X -= b.Gap
@@ -163,10 +188,12 @@ func (b *Box) measureFixedSizesPass() {
 		}
 	}
 
+	// constraint the min size to the declared one
 	b.ContentSize.X = max(b.MinSize.X, measure.X)
 	b.ContentSize.Y = max(b.MinSize.Y, measure.Y)
 	b.Size = b.ContentSize
 
+	// constraint the max size to the declared one
 	if b.MaxSize.X > 0 {
 		b.Size.X = min(b.Size.X, b.MaxSize.X)
 	}
@@ -179,22 +206,27 @@ func (b *Box) stretchPass() {
 	var stretchedChildren int
 	var remainingSpace int
 
-	// remove container padding
+	// init remainingSpace with the direction's (H/V) size minus the padding
+	// from both sides (bot&top/left/right)
 	if b.Flow == FlowHorizontal {
 		remainingSpace = b.Size.X - (b.Padding.Left + b.Padding.Right)
 	} else {
 		remainingSpace = b.Size.Y - (b.Padding.Top + b.Padding.Bottom)
 	}
 
-	// calculate remainingSpace by subtracting the sizes of children
+	// iterate over children to:
+	//	1 - If they are resizable in the same direction as current box:
+	//		Count how many strechedChildren there are (to split the space evenly)
+	//		Substract the gaps from the remainingSpace
+	//	2 - If not, then substract their fixed sizes and the gaps.
 	for _, child := range b.Children {
 		// how many children will need space
 		if child.LineResize == ResizeStretch {
 			stretchedChildren += 1
 			remainingSpace -= b.Gap
 		} else {
-			// how much space (fixed) children are taking
-			if child.Flow == FlowHorizontal {
+			// how much space (fixed) children are taking space
+			if b.Flow == FlowHorizontal {
 				remainingSpace -= child.Size.X + b.Gap
 			} else {
 				remainingSpace -= child.Size.Y + b.Gap
@@ -202,7 +234,7 @@ func (b *Box) stretchPass() {
 		}
 	}
 
-	// Remove last gap
+	// remove last gap (fence post problem)
 	if len(b.Children) > 0 {
 		remainingSpace += b.Gap
 	}
@@ -239,6 +271,7 @@ func (b *Box) stretchPass() {
 }
 
 func (b *Box) wrapPass() {
+	// tranverse children first
 	for _, child := range b.Children {
 		child.wrapPass()
 	}
@@ -250,16 +283,35 @@ func (b *Box) wrapPass() {
 		fmt.Printf("detected overflow on Y for %s", b.String())
 	}
 
+	// limit max scroll to the size of missing content only (overflown)
 	maxScrollX := max(0, b.ContentSize.X-b.Size.X)
 	maxScrollY := max(0, b.ContentSize.Y-b.Size.Y)
+
+	// clamp the scroll offset (either input or previous state) to the max scroll or zero.
 	b.ScrollOffset.X = min(max(b.ScrollOffset.X, 0), maxScrollX)
 	b.ScrollOffset.Y = min(max(b.ScrollOffset.Y, 0), maxScrollY)
+}
+
+// axisAlignOffset computes the offset of the aligned content along one axis, given
+// the box's size, its children's total size on that axis, and the near/far padding.
+func axisAlignOffset(align Alignment, size, childrenSize, padNear, padFar int) int {
+	switch align {
+	case AlignEnd:
+		return size - childrenSize - padFar
+	case AlignCenter:
+		return size/2 - childrenSize/2
+	default:
+		return padNear
+	}
 }
 
 func (b *Box) measurePositionsPass() {
 	var siblingOffset int
 	var parentOffset Vec2i
 	var childrenSize Vec2i
+
+	// measure the total children size after calculating their total sizes, including
+	//	the stretch distribution and the gaps.
 	for _, child := range b.Children {
 		if b.Flow == FlowHorizontal {
 			childrenSize.X += child.Size.X + b.Gap
@@ -274,7 +326,7 @@ func (b *Box) measurePositionsPass() {
 		}
 	}
 
-	// remove latest gap
+	// remove latest gap (fence post problem)
 	if len(b.Children) > 0 {
 		if b.Flow == FlowHorizontal {
 			childrenSize.X -= b.Gap
@@ -283,40 +335,18 @@ func (b *Box) measurePositionsPass() {
 		}
 	}
 
+	// The parentOffset is the origin point for every child in parent. LineAlign always
+	// governs the flow axis and CrossAlign the perpendicular one, so only the axis
+	// mapping needs to branch on Flow - the alignment math itself is axis-agnostic.
 	if b.Flow == FlowHorizontal {
-		if b.LineAlign == AlignEnd {
-			parentOffset.X = b.Size.X - childrenSize.X - b.Padding.Right
-		} else if b.LineAlign == AlignCenter {
-			parentOffset.X = b.Size.X/2 - childrenSize.X/2
-		} else {
-			parentOffset.X = b.Padding.Left
-		}
-
-		if b.CrossAlign == AlignEnd {
-			parentOffset.Y = b.Size.Y - childrenSize.Y - b.Padding.Bottom
-		} else if b.CrossAlign == AlignCenter {
-			parentOffset.Y = b.Size.Y/2 - childrenSize.Y/2
-		} else {
-			parentOffset.Y = b.Padding.Top
-		}
+		parentOffset.X = axisAlignOffset(b.LineAlign, b.Size.X, childrenSize.X, b.Padding.Left, b.Padding.Right)
+		parentOffset.Y = axisAlignOffset(b.CrossAlign, b.Size.Y, childrenSize.Y, b.Padding.Top, b.Padding.Bottom)
 	} else {
-		if b.LineAlign == AlignEnd {
-			parentOffset.Y = b.Size.Y - childrenSize.Y - b.Padding.Bottom
-		} else if b.LineAlign == AlignCenter {
-			parentOffset.Y = b.Size.Y/2 - childrenSize.Y/2
-		} else {
-			parentOffset.Y = b.Padding.Top
-		}
-
-		if b.CrossAlign == AlignEnd {
-			parentOffset.X = b.Size.X - childrenSize.X - b.Padding.Right
-		} else if b.CrossAlign == AlignCenter {
-			parentOffset.X = b.Size.X/2 - childrenSize.X/2
-		} else {
-			parentOffset.X = b.Padding.Left
-		}
+		parentOffset.Y = axisAlignOffset(b.LineAlign, b.Size.Y, childrenSize.Y, b.Padding.Top, b.Padding.Bottom)
+		parentOffset.X = axisAlignOffset(b.CrossAlign, b.Size.X, childrenSize.X, b.Padding.Left, b.Padding.Right)
 	}
 
+	// Move each child to its position relative to its parent and its sibblings,
 	for _, child := range b.Children {
 		if b.Flow == FlowHorizontal {
 			child.Position.X = b.Position.X + parentOffset.X + siblingOffset - b.ScrollOffset.X
@@ -328,10 +358,12 @@ func (b *Box) measurePositionsPass() {
 			siblingOffset += child.Size.Y + b.Gap
 		}
 
+		// Tranverse children, applying the position transformation downwards
 		child.measurePositionsPass()
 	}
 }
 
+// Contains returns true if current box contains a point
 func (b *Box) Contains(pt Vec2i) bool {
 	return pt.X >= b.Position.X && pt.X < b.Position.X+b.Size.X &&
 		pt.Y >= b.Position.Y && pt.Y < b.Position.Y+b.Size.Y
