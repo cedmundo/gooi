@@ -5,6 +5,7 @@ import (
 
 	"github.com/Zyko0/go-sdl3/bin/binsdl"
 	"github.com/Zyko0/go-sdl3/sdl"
+	"github.com/Zyko0/go-sdl3/ttf"
 )
 
 /* Notes:
@@ -72,6 +73,31 @@ type Box struct {
 	AnchorY      Alignment
 	Offset       Vec2i
 	Children     []*Box
+
+	// Text, if set, makes this box a text leaf: it should have no Children (mixing
+	// text and child boxes in one box isn't supported). Font must be set too - it's
+	// a shared resource (opened once per file+size, not owned per box) so the
+	// caller is responsible for its lifetime. TextColor is the glyph color, separate
+	// from Color which is this box's own background fill. Overflow == OverflowWrap
+	// word-wraps the text to this box's width instead of a single line, reusing the
+	// same field that controls child-box wrapping.
+	Text      string
+	Font      *ttf.Font
+	TextColor Color
+
+	// cached rasterization of Text, invalidated when Text or the wrap width changes
+	textTexture   *sdl.Texture
+	textTexSize   Vec2i
+	textWrapWidth int
+	textCache     string
+
+	// set by the parent's stretchPass in absolute X/Y terms whenever it stretches
+	// this box on that axis (LineResize/CrossResize are ambiguous on their own -
+	// which axis they mean depends on the *parent's* Flow, which a box can't see
+	// from its own Flow field). Read by wrap/text auto-grow to tell "my parent
+	// already claimed this axis" apart from "this axis is free to grow".
+	stretchedX bool
+	stretchedY bool
 }
 
 const (
@@ -149,6 +175,18 @@ func (b *Box) Render(renderer *sdl.Renderer, parent *Box) {
 		W: float32(b.Size.X),
 		H: float32(b.Size.Y),
 	})
+
+	// blit the cached text texture at its natural (rasterized) size, inset by
+	// this box's own padding - text isn't stretched to fill extra space.
+	if b.textTexture != nil {
+		renderer.RenderTexture(b.textTexture, nil, &sdl.FRect{
+			X: float32(b.Position.X + b.Padding.Left),
+			Y: float32(b.Position.Y + b.Padding.Top),
+			W: float32(b.textTexSize.X),
+			H: float32(b.textTexSize.Y),
+		})
+	}
+
 	for _, child := range b.Children {
 		// set clip of the current box dimensions to children
 		renderer.SetClipRect(&sdl.Rect{
@@ -207,6 +245,18 @@ func (b *Box) measureFixedSizesPass() {
 			if child.Size.X > measure.X {
 				measure.X = child.Size.X
 			}
+		}
+	}
+
+	// a text leaf's natural size comes from its unwrapped (single-line) glyph
+	// metrics instead of children - this is only an estimate for boxes that will
+	// end up word-wrapped: wrapPass corrects it once the box's final width (and
+	// therefore its wrap width) is known.
+	if b.Text != "" && b.Font != nil {
+		w, h, err := b.Font.StringSize(b.Text)
+		if err == nil {
+			measure.X = max(measure.X, int(w))
+			measure.Y = max(measure.Y, int(h))
 		}
 	}
 
@@ -288,13 +338,21 @@ func (b *Box) stretchPass() {
 
 	// 1.set the sizes of the stretched children to the distributed space on line
 	// 2.set the sizes of the stretched children to parent size on cross
+	// stretchedX/Y are recorded here, in absolute axis terms, because this is the
+	// only place that actually knows how LineResize/CrossResize map to X/Y for
+	// this child (it depends on b.Flow, which the child itself can't see).
 	for _, child := range flowChildren {
+		child.stretchedX = false
+		child.stretchedY = false
+
 		// stretch children on line, capped to their own MaxSize
 		if child.LineResize == ResizeStretch {
 			if b.Flow == FlowHorizontal {
 				child.Size.X = clampMax(max(distributedSpace, child.MinSize.X), child.MaxSize.X)
+				child.stretchedX = true
 			} else {
 				child.Size.Y = clampMax(max(distributedSpace, child.MinSize.Y), child.MaxSize.Y)
+				child.stretchedY = true
 			}
 		}
 
@@ -302,8 +360,10 @@ func (b *Box) stretchPass() {
 		if child.CrossResize == ResizeStretch {
 			if b.Flow == FlowHorizontal {
 				child.Size.Y = clampMax(b.Size.Y-(b.Padding.Top+b.Padding.Bottom), child.MaxSize.Y)
+				child.stretchedY = true
 			} else {
 				child.Size.X = clampMax(b.Size.X-(b.Padding.Left+b.Padding.Right), child.MaxSize.X)
+				child.stretchedX = true
 			}
 		}
 	}
@@ -381,10 +441,70 @@ func lineCrossSize(line []*Box, flow FlowDirection) int {
 	return size
 }
 
-func (b *Box) wrapPass() {
+// updateTextTexture (re)rasterizes Text into a cached GPU texture when the text
+// or the wrap width has changed since the last rasterization, and updates
+// ContentSize (and, for a wrapped non-stretched box, Size) to the actual
+// rasterized footprint - the real word-wrapped size, not the single-line
+// estimate measureFixedSizesPass had to make before this box's final width
+// was known.
+func (b *Box) updateTextTexture(renderer *sdl.Renderer) {
+	wrapWidth := 0 // 0 means single-line/unwrapped, per TTF's convention
+	if b.Overflow == OverflowWrap {
+		wrapWidth = max(1, b.Size.X-(b.Padding.Left+b.Padding.Right))
+	}
+
+	if b.textTexture != nil && b.textCache == b.Text && b.textWrapWidth == wrapWidth {
+		return // already up to date
+	}
+
+	fg := sdl.Color{R: b.TextColor.R, G: b.TextColor.G, B: b.TextColor.B, A: b.TextColor.A}
+
+	var surface *sdl.Surface
+	var err error
+	if wrapWidth > 0 {
+		surface, err = b.Font.RenderTextBlendedWrapped(b.Text, fg, int32(wrapWidth))
+	} else {
+		surface, err = b.Font.RenderTextBlended(b.Text, fg)
+	}
+	if err != nil {
+		fmt.Println("failed to rasterize text for", b.Name, err)
+		return
+	}
+	defer surface.Destroy()
+
+	texture, err := renderer.CreateTextureFromSurface(surface)
+	if err != nil {
+		fmt.Println("failed to upload text texture for", b.Name, err)
+		return
+	}
+
+	if b.textTexture != nil {
+		b.textTexture.Destroy()
+	}
+	b.textTexture = texture
+	b.textTexSize = Vec2i{X: int(surface.W), Y: int(surface.H)}
+	b.textWrapWidth = wrapWidth
+	b.textCache = b.Text
+
+	if wrapWidth > 0 {
+		b.ContentSize.X = b.textTexSize.X + b.Padding.Left + b.Padding.Right
+		b.ContentSize.Y = b.textTexSize.Y + b.Padding.Top + b.Padding.Bottom
+		// text always wraps into more rows growing downward, regardless of this
+		// box's own (meaningless, for a leaf) Flow - so the axis to grow is
+		// always Y, unless the parent already claimed it via stretch.
+		if !b.stretchedY {
+			b.Size.Y = clampMax(max(b.MinSize.Y, b.ContentSize.Y), b.MaxSize.Y)
+		}
+	}
+}
+
+// wrapPass takes the renderer because a wrapped text leaf needs it to rasterize
+// its glyphs into a GPU texture once its final wrap width is known - see
+// updateTextTexture. Boxes with no Text don't touch the renderer at all.
+func (b *Box) wrapPass(renderer *sdl.Renderer) {
 	// tranverse children first
 	for _, child := range b.Children {
-		child.wrapPass()
+		child.wrapPass(renderer)
 	}
 
 	// wrapping changes the content size from "one line as long as needed" to
@@ -418,6 +538,26 @@ func (b *Box) wrapPass() {
 			b.ContentSize.Y = maxLine + b.Padding.Top + b.Padding.Bottom
 			b.ContentSize.X = totalCross + b.Padding.Left + b.Padding.Right
 		}
+
+		// measureFixedSizesPass sized this box before wrapping was decided, so a
+		// FitContent box is still sized for one line. Now that we know the real
+		// wrapped footprint, let it grow on the cross axis (relative to this
+		// box's own Flow, since that's what decides which axis stacks the
+		// wrapped lines) to fit - unless the parent already claimed that axis
+		// via stretch.
+		if b.Flow == FlowHorizontal {
+			if !b.stretchedY {
+				b.Size.Y = clampMax(max(b.MinSize.Y, b.ContentSize.Y), b.MaxSize.Y)
+			}
+		} else {
+			if !b.stretchedX {
+				b.Size.X = clampMax(max(b.MinSize.X, b.ContentSize.X), b.MaxSize.X)
+			}
+		}
+	}
+
+	if b.Text != "" && b.Font != nil {
+		b.updateTextTexture(renderer)
 	}
 
 	if b.ContentSize.X > b.Size.X {
@@ -610,6 +750,19 @@ func (b *Box) measurePositionsPass() {
 	}
 }
 
+// Destroy releases this box's cached text texture, recursively, for every box
+// in its subtree. Fonts aren't touched here: they're shared resources owned by
+// whoever loaded them, not by the boxes that reference them.
+func (b *Box) Destroy() {
+	if b.textTexture != nil {
+		b.textTexture.Destroy()
+		b.textTexture = nil
+	}
+	for _, child := range b.Children {
+		child.Destroy()
+	}
+}
+
 // Contains returns true if current box contains a point
 func (b *Box) Contains(pt Vec2i) bool {
 	return pt.X >= b.Position.X && pt.X < b.Position.X+b.Size.X &&
@@ -636,14 +789,29 @@ func (b *Box) FindScrollableAt(pt Vec2i) *Box {
 	return nil
 }
 
-func (b *Box) MeasureLayout() {
+func (b *Box) MeasureLayout(renderer *sdl.Renderer) {
 	b.measureFixedSizesPass()
 	b.stretchPass()
-	b.wrapPass()
+	b.wrapPass(renderer)
 	b.measurePositionsPass()
 }
 
-func makeUI() *Box {
+func makeUI(font *ttf.Font) *Box {
+	// paragraph wraps to root's width and grows tall enough to fit however many
+	// lines that takes - both driven entirely by its own content, independent of
+	// its sibling below, so there's no risk of the sibling's stretch allocation
+	// being computed against a stale pre-wrap estimate.
+	paragraph := &Box{
+		Name:        "paragraph",
+		Color:       Color{R: 40, G: 40, B: 48, A: 255},
+		Text:        "This paragraph wraps to fit the window's width and grows taller as needed - resize the window to see it rewrap and the grid below reflow to make room.",
+		Font:        font,
+		TextColor:   Color{R: 230, G: 230, B: 230, A: 255},
+		CrossResize: ResizeStretch,
+		Overflow:    OverflowWrap,
+		Padding:     Rect4i{Top: 8, Left: 8, Right: 8, Bottom: 8},
+	}
+
 	children1 := make([]*Box, 0, 20)
 	for i := range cap(children1) {
 		item := &Box{
@@ -687,7 +855,6 @@ func makeUI() *Box {
 		Flow:        FlowHorizontal,
 		LineAlign:   AlignStart,
 		CrossAlign:  AlignStart,
-		LineResize:  ResizeStretch,
 		CrossResize: ResizeStretch,
 		Overflow:    OverflowWrap,
 		Children:    children1,
@@ -698,11 +865,12 @@ func makeUI() *Box {
 	root := &Box{
 		Name:     "root",
 		Color:    Color{R: 30, G: 30, B: 30, A: 255},
-		Flow:     FlowHorizontal,
+		Flow:     FlowVertical,
 		MinSize:  Vec2i{X: 500, Y: 500},
 		MaxSize:  Vec2i{X: 500, Y: 500},
 		Padding:  Rect4i{Top: 10, Bottom: 10, Left: 10, Right: 10},
-		Children: []*Box{a},
+		Gap:      10,
+		Children: []*Box{paragraph, a},
 	}
 	return root
 }
@@ -711,9 +879,25 @@ func main() {
 	defer binsdl.Load().Unload()
 	defer sdl.Quit()
 
+	if err := ttf.LoadLibrary("/usr/local/lib/libSDL3_ttf.so"); err != nil {
+		panic(err)
+	}
+	defer ttf.CloseLibrary()
+
 	if err := sdl.Init(sdl.INIT_VIDEO); err != nil {
 		panic(err)
 	}
+
+	if err := ttf.Init(); err != nil {
+		panic(err)
+	}
+	defer ttf.Quit()
+
+	font, err := ttf.OpenFont("ADLaMDisplay-Regular.ttf", 18)
+	if err != nil {
+		panic(err)
+	}
+	defer font.Close()
 
 	window, renderer, err := sdl.CreateWindowAndRenderer("Flexbox", 500, 500, sdl.WINDOW_RESIZABLE)
 	if err != nil {
@@ -722,8 +906,9 @@ func main() {
 	defer renderer.Destroy()
 	defer window.Destroy()
 
-	ui := makeUI()
-	ui.MeasureLayout()
+	ui := makeUI(font)
+	defer ui.Destroy()
+	ui.MeasureLayout(renderer)
 	// ui.Debug(0)
 
 	sdl.RunLoop(func() error {
@@ -739,7 +924,7 @@ func main() {
 				ui.MinSize.Y = int(event.WindowEvent().Data2)
 				ui.MaxSize.X = int(event.WindowEvent().Data1)
 				ui.MaxSize.Y = int(event.WindowEvent().Data2)
-				ui.MeasureLayout()
+				ui.MeasureLayout(renderer)
 				//fmt.Println("================================")
 				//ui.Debug(0)
 			}
@@ -760,7 +945,7 @@ func main() {
 
 					target.ScrollOffset.X -= int(dx * scrollSpeed)
 					target.ScrollOffset.Y -= int(dy * scrollSpeed)
-					ui.MeasureLayout()
+					ui.MeasureLayout(renderer)
 				}
 			}
 		}
