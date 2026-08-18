@@ -101,6 +101,8 @@ const (
 	PositionFlow PositionMode = "flow"
 	// PositionAbsolute is positioned via Offset from the parent's padding-box origin,
 	// ignoring flow entirely: it doesn't consume space or affect siblings/content size.
+	// Offset is always measured from the top-left corner - there's no equivalent of
+	// CSS's right/bottom to anchor from the opposite edge.
 	PositionAbsolute = "absolute"
 )
 
