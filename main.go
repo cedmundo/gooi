@@ -32,21 +32,22 @@ type Rect4i struct {
 }
 
 type Box struct {
-	Color         Color
-	Flow          FlowDirection
-	Gap           int
-	Position      Vec2i
-	Size          Vec2i
-	MinSize       Vec2i
-	MaxSize       Vec2i
-	Padding       Rect4i
-	LineAlign     Alignment
-	CrossAlign    Alignment
-	LineResize    ResizeMode
-	CrossResize   ResizeMode
-	LineOverflow  OverflowMode
-	CrossOverflow OverflowMode
-	Children      []*Box
+	Name        string
+	Color       Color
+	Flow        FlowDirection
+	Gap         int
+	Position    Vec2i
+	Size        Vec2i
+	MinSize     Vec2i
+	MaxSize     Vec2i
+	ContentSize Vec2i
+	Padding     Rect4i
+	LineAlign   Alignment
+	CrossAlign  Alignment
+	LineResize  ResizeMode
+	CrossResize ResizeMode
+	Overflow    OverflowMode
+	Children    []*Box
 }
 
 const (
@@ -63,6 +64,7 @@ const (
 const (
 	ResizeFitContent ResizeMode = "fit"
 	ResizeStretch               = "stretch"
+	ResizeFixed                 = "fixed"
 )
 
 const (
@@ -79,8 +81,8 @@ func (v *Vec2i) String() string {
 }
 
 func (b *Box) String() string {
-	return fmt.Sprintf("box[color=%s pos=%s size=%s min_size=%s max_size=%s]\n",
-		b.Color.String(), b.Position.String(), b.Size.String(), b.MinSize.String(), b.MaxSize.String())
+	return fmt.Sprintf("box[%s color=%s pos=%s size=%s min_size=%s max_size=%s]\n",
+		b.Name, b.Color.String(), b.Position.String(), b.Size.String(), b.MinSize.String(), b.MaxSize.String())
 }
 
 func (b *Box) Debug(depth int) {
@@ -157,20 +159,8 @@ func (b *Box) measureFixedSizesPass() {
 	}
 
 	b.Size.X = max(b.MinSize.X, measure.X)
-	if b.MaxSize.X > 0 {
-		if b.Size.X > b.MaxSize.X {
-			fmt.Println("x overflow detected for ", b.String())
-		}
-		b.Size.X = min(b.Size.X, b.MaxSize.X)
-	}
-
 	b.Size.Y = max(b.MinSize.Y, measure.Y)
-	if b.MaxSize.Y > 0 {
-		if b.Size.Y > b.MaxSize.Y {
-			fmt.Println("y overflow detected for ", b.String())
-		}
-		b.Size.Y = min(b.Size.Y, b.MaxSize.Y)
-	}
+	b.ContentSize = b.Size
 }
 
 func (b *Box) stretchPass() {
@@ -233,6 +223,20 @@ func (b *Box) stretchPass() {
 		}
 
 		child.stretchPass()
+	}
+}
+
+func (b *Box) wrapPass(parentSize Vec2i) {
+	fmt.Println(b.Name, "size", b.Size.String(), "parentSize", parentSize.String())
+	for _, child := range b.Children {
+		child.wrapPass(b.Size)
+		if child.ContentSize.X > parentSize.X {
+			fmt.Println("detected overflow on X for %s", b.String())
+		}
+
+		if child.ContentSize.Y > parentSize.Y {
+			fmt.Println("detected overflow on Y for %s", b.String())
+		}
 	}
 }
 
@@ -315,80 +319,45 @@ func (b *Box) measurePositionsPass() {
 func (b *Box) MeasureLayout() {
 	b.measureFixedSizesPass()
 	b.stretchPass()
+	b.wrapPass(b.Size)
 	b.measurePositionsPass()
 }
 
 func makeUI() *Box {
-	children1 := make([]*Box, 0, 50)
-	for i := range 100 {
-		c := &Box{
-			Color:      Color{R: uint8(60 + i), G: uint8(60 + i), B: uint8(60 + i), A: 255},
-			MinSize:    Vec2i{X: 40, Y: 40},
-			Flow:       FlowHorizontal,
-			LineResize: ResizeStretch,
-			Children:   []*Box{},
+	children1 := make([]*Box, 0, 20)
+	for i := range cap(children1) {
+		item := &Box{
+			Name:     fmt.Sprintf("Item%d", i),
+			Color:    Color{R: uint8(60 + i), G: uint8(60 + i), B: uint8(60 + i), A: 255},
+			MinSize:  Vec2i{X: 40, Y: 40},
+			Flow:     FlowHorizontal,
+			Children: []*Box{},
 		}
-		children1 = append(children1, c)
-	}
-
-	children2 := make([]*Box, 0, 50)
-	for i := range 100 {
-		c := &Box{
-			Color:      Color{R: uint8(60 + i), G: uint8(60 + i), B: uint8(60 + i), A: 255},
-			MinSize:    Vec2i{X: 40, Y: 40},
-			Flow:       FlowHorizontal,
-			LineResize: ResizeStretch,
-			Children:   []*Box{},
-		}
-		children2 = append(children2, c)
+		children1 = append(children1, item)
 	}
 
 	a := &Box{
-		Color:        Color{R: 50, G: 50, B: 50, A: 255},
-		Flow:         FlowHorizontal,
-		LineAlign:    AlignStart,
-		CrossAlign:   AlignStart,
-		LineResize:   ResizeStretch,
-		CrossResize:  ResizeStretch,
-		LineOverflow: OverflowClip,
-		Children:     children1,
-		Padding:      Rect4i{Top: 10, Left: 10, Right: 10, Bottom: 10},
-		Gap:          10,
-	}
-
-	b := &Box{
-		Color:        Color{R: 50, G: 50, B: 50, A: 255},
-		Flow:         FlowHorizontal,
-		LineAlign:    AlignStart,
-		CrossAlign:   AlignStart,
-		LineResize:   ResizeStretch,
-		CrossResize:  ResizeStretch,
-		LineOverflow: OverflowClip,
-		Children:     children2,
-		Padding:      Rect4i{Top: 10, Left: 10, Right: 10, Bottom: 10},
-		Gap:          10,
-	}
-
-	container := &Box{
-		Color:        Color{R: 40, G: 40, B: 40, A: 255},
-		Flow:         FlowHorizontal,
-		LineAlign:    AlignStart,
-		CrossAlign:   AlignStart,
-		LineResize:   ResizeStretch,
-		CrossResize:  ResizeStretch,
-		LineOverflow: OverflowClip,
-		Padding:      Rect4i{Top: 10, Left: 10, Right: 10, Bottom: 10},
-		Gap:          10,
-		Children:     []*Box{a, b},
+		Name:        "a",
+		Color:       Color{R: 50, G: 50, B: 60, A: 255},
+		Flow:        FlowHorizontal,
+		LineAlign:   AlignStart,
+		CrossAlign:  AlignStart,
+		LineResize:  ResizeStretch,
+		CrossResize: ResizeFitContent,
+		Overflow:    OverflowWrap,
+		Children:    children1,
+		Padding:     Rect4i{Top: 10, Left: 10, Right: 10, Bottom: 10},
+		Gap:         10,
 	}
 
 	root := &Box{
+		Name:     "root",
 		Color:    Color{R: 30, G: 30, B: 30, A: 255},
-		Flow:     FlowVertical,
+		Flow:     FlowHorizontal,
 		MinSize:  Vec2i{X: 500, Y: 500},
 		MaxSize:  Vec2i{X: 500, Y: 500},
 		Padding:  Rect4i{Top: 10, Bottom: 10, Left: 10, Right: 10},
-		Children: []*Box{container},
+		Children: []*Box{a},
 	}
 	return root
 }
