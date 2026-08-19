@@ -861,15 +861,69 @@ func makeUI(font *ttf.Font, happyFaceTexture *sdl.GPUTexture, happyFaceSize Vec2
 		Gap:         10,
 	}
 
+	// vItems are taller stacked than vScroll's fixed height allows, so it only
+	// overflows on Y - a plain mouse wheel scrolls it vertically, no fallback
+	// axis-swap needed (that's only for a box that overflows on X only, like
+	// hScroll below).
+	vItems := make([]*Box, 0, 10)
+	for i := range cap(vItems) {
+		vItems = append(vItems, &Box{
+			Name:        fmt.Sprintf("vItem%d", i),
+			Color:       Color{R: uint8(70 + i*6), G: uint8(90 + i*6), B: 210, A: 255},
+			MinSize:     Vec2i{X: 60, Y: 40},
+			CrossResize: ResizeStretch,
+		})
+	}
+	vScroll := &Box{
+		Name:       "vScroll",
+		Color:      Color{R: 45, G: 45, B: 55, A: 255},
+		Flow:       FlowVertical,
+		LineAlign:  AlignStart,
+		CrossAlign: AlignStart,
+		MinSize:    Vec2i{X: 460, Y: 120},
+		MaxSize:    Vec2i{X: 460, Y: 120},
+		Overflow:   OverflowScroll,
+		Padding:    Rect4i{Top: 8, Left: 8, Right: 8, Bottom: 8},
+		Gap:        8,
+		Children:   vItems,
+	}
+
+	// hItems are laid out wider than hScroll's fixed width allows, so it only
+	// overflows on X - this is the case the wheel handler's fallback exists
+	// for: a plain vertical wheel gesture scrolls the X axis since there's no
+	// Y overflow to scroll instead.
+	hItems := make([]*Box, 0, 12)
+	for i := range cap(hItems) {
+		hItems = append(hItems, &Box{
+			Name:        fmt.Sprintf("hItem%d", i),
+			Color:       Color{R: 210, G: uint8(90 + i*6), B: uint8(70 + i*6), A: 255},
+			MinSize:     Vec2i{X: 60, Y: 60},
+			CrossResize: ResizeStretch,
+		})
+	}
+	hScroll := &Box{
+		Name:       "hScroll",
+		Color:      Color{R: 45, G: 45, B: 55, A: 255},
+		Flow:       FlowHorizontal,
+		LineAlign:  AlignStart,
+		CrossAlign: AlignStart,
+		MinSize:    Vec2i{X: 460, Y: 80},
+		MaxSize:    Vec2i{X: 460, Y: 80},
+		Overflow:   OverflowScroll,
+		Padding:    Rect4i{Top: 8, Left: 8, Right: 8, Bottom: 8},
+		Gap:        8,
+		Children:   hItems,
+	}
+
 	root := &Box{
 		Name:     "root",
 		Color:    Color{R: 30, G: 30, B: 30, A: 255},
 		Flow:     FlowVertical,
-		MinSize:  Vec2i{X: 500, Y: 500},
-		MaxSize:  Vec2i{X: 500, Y: 500},
+		MinSize:  Vec2i{X: 500, Y: 700},
+		MaxSize:  Vec2i{X: 500, Y: 700},
 		Padding:  Rect4i{Top: 10, Bottom: 10, Left: 10, Right: 10},
 		Gap:      10,
-		Children: []*Box{paragraph, a},
+		Children: []*Box{paragraph, a, vScroll, hScroll},
 	}
 	return root
 }
@@ -903,7 +957,7 @@ func main() {
 	}
 	defer font.Close()
 
-	ctx, err := NewGPUContext("Flexbox", 500, 500)
+	ctx, err := NewGPUContext("Flexbox", 500, 700)
 	if err != nil {
 		panic(err)
 	}
