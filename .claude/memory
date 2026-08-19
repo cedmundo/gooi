@@ -14,13 +14,14 @@ Package layout:
 - `components/` - concrete widgets built on layout: Style (shared theme
   value), Fonts/Icons (resource caches), Label, Button, IconLabel,
   IconButton, Checkbox, RadioGroup/RadioButton, Overlay (relative overlay
-  primitive), Select, ContextMenu (both built on Overlay - see below).
+  primitive), Select, ContextMenu (both built on Overlay), Tabs (does NOT
+  use Overlay - see below).
 - `cmd/example-layout` - raw layout engine demo (no components).
 - `cmd/component-label-example`, `cmd/component-button-example`,
   `cmd/component-icon-example`, `cmd/component-checkbox-example`,
   `cmd/component-overlay-example`, `cmd/component-select-example`,
-  `cmd/component-contextmenu-example` - one demo binary per component (or
-  closely-related group of components).
+  `cmd/component-contextmenu-example`, `cmd/component-tabs-example` - one
+  demo binary per component (or closely-related group of components).
 - `resources/` - fonts/images. `layout/shaders/` - HLSL source + compiled
   SPIR-V (rebuild via `make shaders`, needs `shadercross`/`spirv-opt`).
 
@@ -245,6 +246,46 @@ both clean. This is the general shape worth remembering for any future
 "iterate a set of boxes and the order matters" code in this engine: keep
 an ordered slice alongside the map rather than relying on map iteration
 order at all, even when it happens to look fine in casual testing.
+
+### Tabs (2026-08-19): first widget that deliberately does NOT use Overlay
+
+Simpler than Select/ContextMenu: no floating placement, no escaping
+ancestor clipping - just `RadioGroup`-style mutual exclusivity (one active
+header) driving which child is attached under a content box (the same
+"swap what's in `Children`" trick `OverlayState.Open`/`Close` uses, just
+without ever touching `root`).
+
+The one real design question - can tab headers reuse `Button`/
+`wireInteractive` for hover/press feedback - was no, confirmed by a
+design-review pass: `wireInteractive` (`components/button.go`) always
+reverts a box's color to the style's *static* `Background` on
+`HoverLeave`/`PressUp`, which would stomp the active tab's distinct
+persistent color the instant the pointer left it. So headers
+(`components/tabs.go`) are bare boxes (`buildTextBox` + `style.Padding`,
+same as `Checkbox`/`RadioButton`'s indicator rows) with only `EventClick`
+registered directly - no hover/press dynamics, the same accepted v1
+simplification Checkbox/RadioButton already made for their own persistent
+state. Added `Style.ActiveBackground`/`ActiveTextColor` +
+`EffectiveActiveBackground`/`EffectiveActiveTextColor` (same zero-alpha
+convention as `CheckColor`) for the active header's color.
+
+`TabsState.SetActive` merges the header-restyle and content-swap into one
+loop keyed by index (`headers[i]`/`tabs[i]` are parallel), unlike
+`RadioGroup.Select`'s and `Select.selectValue`'s separate loops - possible
+here specifically because headers and tabs are built 1:1 in the same order.
+Unlike `Select`/`Overlay`, `Tabs` takes no `root`/`textEngine` params and
+never calls `MeasureLayout` itself: swapping content can change size, but
+`Tabs` is a normal flow-nested component, not one that structurally
+attaches/detaches under `root` - the app calls its own
+`root.MeasureLayout()` after `SetActive`, same as every `Checkbox`/`Button`
+demo already does for any layout-affecting change. `initial` not matching
+any `tab.Value` falls back to `tabs[0]` rather than leaving the widget with
+no content attached at all (the equivalent gap in `Select` is only
+cosmetic - an unmatched `initial` just shows as the trigger's literal
+label - so `Tabs` needed a real default, not just matching `Select`'s
+behavior). Verified via headless-X screenshots: initial tab active +
+its content shown, clicking a second header swaps both the active-header
+highlight and the content, clicking a third confirms it generalizes.
 
 ## Next up
 

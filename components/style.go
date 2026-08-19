@@ -30,6 +30,12 @@ type Style struct {
 	// state colors, falling back to TextColor via EffectiveCheckColor.
 	CheckColor layout.Color
 
+	// ActiveBackground/ActiveTextColor are Tabs' active-header colors, same
+	// zero-alpha-means-unset convention, falling back to Background/
+	// TextColor via EffectiveActiveBackground/EffectiveActiveTextColor.
+	ActiveBackground layout.Color
+	ActiveTextColor  layout.Color
+
 	Padding layout.Rect4i
 }
 
@@ -73,4 +79,21 @@ func (s Style) EffectiveCheckColor() layout.Color {
 		return s.TextColor
 	}
 	return s.CheckColor
+}
+
+// EffectiveActiveBackground/EffectiveActiveTextColor resolve
+// ActiveBackground/ActiveTextColor's zero-means-unset convention, falling
+// back to Background/TextColor.
+func (s Style) EffectiveActiveBackground() layout.Color {
+	if s.ActiveBackground.A == 0 {
+		return s.Background
+	}
+	return s.ActiveBackground
+}
+
+func (s Style) EffectiveActiveTextColor() layout.Color {
+	if s.ActiveTextColor.A == 0 {
+		return s.TextColor
+	}
+	return s.ActiveTextColor
 }
