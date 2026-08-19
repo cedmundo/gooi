@@ -5,7 +5,6 @@ import (
 
 	"github.com/Zyko0/go-sdl3/bin/binimg"
 	"github.com/Zyko0/go-sdl3/bin/binsdl"
-	"github.com/Zyko0/go-sdl3/img"
 	"github.com/Zyko0/go-sdl3/sdl"
 	"github.com/Zyko0/go-sdl3/ttf"
 )
@@ -75,7 +74,14 @@ type Box struct {
 	AnchorY      Alignment
 	Offset       Vec2i
 	Children     []*Box
-	Texture      *sdl.Texture
+
+	// GPUTexture, if set, makes this box render a plain image, scaled to fill its
+	// content box (Size minus Padding). It's a reference, not owned by the box -
+	// the caller that loaded it (see LoadGPUImage in gpu.go) is responsible for
+	// releasing it. GPUTextureSize is tracked separately because a *sdl.GPUTexture
+	// is an opaque handle with no queryable dimensions, unlike sdl.Texture.
+	GPUTexture     *sdl.GPUTexture
+	GPUTextureSize Vec2i
 
 	// Text, if set, makes this box a text leaf: it should have no Children (mixing
 	// text and child boxes in one box isn't supported). Font must be set too - it's
@@ -84,14 +90,12 @@ type Box struct {
 	// from Color which is this box's own background fill. Overflow == OverflowWrap
 	// word-wraps the text to this box's width instead of a single line, reusing the
 	// same field that controls child-box wrapping.
+	//
+	// TODO: glyphs aren't drawn yet - see updateTextSize - only laid out. Drawing
+	// text via SDL_ttf's GPU text engine is a follow-up.
 	Text      string
 	Font      *ttf.Font
 	TextColor Color
-
-	// cached rasterization of Text, invalidated when Text or the wrap width changes
-	textureSize   Vec2i
-	textWrapWidth int
-	textCache     string
 
 	// set by the parent's stretchPass in absolute X/Y terms whenever it stretches
 	// this box on that axis (LineResize/CrossResize are ambiguous on their own -
@@ -164,62 +168,6 @@ func (b *Box) Debug(depth int) {
 	}
 }
 
-// Render renders a rect on screen then tranverses children.
-//
-//	After rending current box, the children are then rendered on top of it,
-//	a clip rect is also set so the overflow content is hidden.
-func (b *Box) Render(renderer *sdl.Renderer, parent *Box) {
-	// draw current box
-	renderer.SetDrawColor(b.Color.R, b.Color.G, b.Color.B, b.Color.A)
-	renderer.RenderFillRect(&sdl.FRect{
-		X: float32(b.Position.X),
-		Y: float32(b.Position.Y),
-		W: float32(b.Size.X),
-		H: float32(b.Size.Y),
-	})
-
-	// blit the cached texture, inset by this box's own padding. A plain image
-	// box scales to fill its content box; text never does - stretching glyphs
-	// past their rasterized size warps/blurs them, so it always renders at its
-	// natural size instead.
-	if b.Texture != nil {
-		dst := &sdl.FRect{
-			X: float32(b.Position.X + b.Padding.Left),
-			Y: float32(b.Position.Y + b.Padding.Top),
-			W: float32(b.textureSize.X),
-			H: float32(b.textureSize.Y),
-		}
-		if b.Text == "" {
-			dst.W = float32(b.Size.X - b.Padding.Left - b.Padding.Right)
-			dst.H = float32(b.Size.Y - b.Padding.Top - b.Padding.Bottom)
-		}
-		renderer.RenderTexture(b.Texture, nil, dst)
-	}
-
-	for _, child := range b.Children {
-		// set clip of the current box dimensions to children
-		renderer.SetClipRect(&sdl.Rect{
-			X: int32(b.Position.X),
-			Y: int32(b.Position.Y),
-			W: int32(b.Size.X),
-			H: int32(b.Size.Y),
-		})
-		// render children
-		child.Render(renderer, b)
-	}
-
-	if parent != nil {
-		// restore the clip to the parent's one so the sibblings can render
-		// using the same clip as current box
-		renderer.SetClipRect(&sdl.Rect{
-			X: int32(parent.Position.X),
-			Y: int32(parent.Position.Y),
-			W: int32(parent.Size.X),
-			H: int32(parent.Size.Y),
-		})
-	}
-}
-
 // flowChildren returns the children that participate in flow layout, excluding
 // those with PositionMode == PositionAbsolute.
 func (b *Box) flowChildren() []*Box {
@@ -267,11 +215,11 @@ func (b *Box) measureFixedSizesPass() {
 			measure.X = max(measure.X, int(w))
 			measure.Y = max(measure.Y, int(h))
 		}
-	} else if b.Texture != nil {
-		// unlike text, an image's size is already known the moment its Texture is
+	} else if b.GPUTexture != nil {
+		// unlike text, an image's size is already known the moment its GPUTexture is
 		// set - no need to wait for a later pass to measure it.
-		measure.X = max(measure.X, int(b.Texture.W))
-		measure.Y = max(measure.Y, int(b.Texture.H))
+		measure.X = max(measure.X, b.GPUTextureSize.X)
+		measure.Y = max(measure.Y, b.GPUTextureSize.Y)
 	}
 
 	// add parent paddings
@@ -455,75 +403,41 @@ func lineCrossSize(line []*Box, flow FlowDirection) int {
 	return size
 }
 
-// updateTextTexture (re)rasterizes Text into a cached GPU texture when the text
-// or the wrap width has changed since the last rasterization, and updates
-// ContentSize (and, for a wrapped non-stretched box, Size) to the actual
-// rasterized footprint - the real word-wrapped size, not the single-line
-// estimate measureFixedSizesPass had to make before this box's final width
-// was known.
-func (b *Box) updateTextTexture(renderer *sdl.Renderer) {
+// updateTextSize corrects ContentSize (and, for a wrapped non-stretched box,
+// Size) from the real word-wrapped text metrics, once this box's final width
+// is known - measureFixedSizesPass could only estimate with a single-line
+// guess before wrapping was decided. This reapplies every call (not cached)
+// since it's cheap: it only measures, it doesn't rasterize anything - drawing
+// the glyphs themselves is a separate concern (see gpu.go's TODO).
+func (b *Box) updateTextSize() {
 	wrapWidth := 0 // 0 means single-line/unwrapped, per TTF's convention
 	if b.Overflow == OverflowWrap {
 		wrapWidth = max(1, b.Size.X-(b.Padding.Left+b.Padding.Right))
 	}
-
-	if b.Texture == nil || b.textCache != b.Text || b.textWrapWidth != wrapWidth {
-		fg := sdl.Color{R: b.TextColor.R, G: b.TextColor.G, B: b.TextColor.B, A: b.TextColor.A}
-
-		var surface *sdl.Surface
-		var err error
-		if wrapWidth > 0 {
-			surface, err = b.Font.RenderTextBlendedWrapped(b.Text, fg, int32(wrapWidth))
-		} else {
-			surface, err = b.Font.RenderTextBlended(b.Text, fg)
-		}
-		if err != nil {
-			fmt.Println("failed to rasterize text for", b.Name, err)
-			return
-		}
-		defer surface.Destroy()
-
-		texture, err := renderer.CreateTextureFromSurface(surface)
-		if err != nil {
-			fmt.Println("failed to upload text texture for", b.Name, err)
-			return
-		}
-
-		if b.Texture != nil {
-			b.Texture.Destroy()
-		}
-		b.Texture = texture
-		b.textureSize = Vec2i{X: int(surface.W), Y: int(surface.H)}
-		b.textWrapWidth = wrapWidth
-		b.textCache = b.Text
+	if wrapWidth == 0 {
+		return
 	}
 
-	// This must reapply every call, not just when the texture above was freshly
-	// rasterized: measureFixedSizesPass unconditionally resets Size to the
-	// unwrapped single-line estimate at the start of every single MeasureLayout
-	// call, so skipping this on a cache hit left Size collapsed back to one
-	// line while the (unchanged, still correct) texture stayed multi-line tall -
-	// the next sibling then got positioned right after that collapsed height
-	// and painted over the lower lines of text.
-	if wrapWidth > 0 {
-		b.ContentSize.X = b.textureSize.X + b.Padding.Left + b.Padding.Right
-		b.ContentSize.Y = b.textureSize.Y + b.Padding.Top + b.Padding.Bottom
-		// text always wraps into more rows growing downward, regardless of this
-		// box's own (meaningless, for a leaf) Flow - so the axis to grow is
-		// always Y, unless the parent already claimed it via stretch.
-		if !b.stretchedY {
-			b.Size.Y = clampMax(max(b.MinSize.Y, b.ContentSize.Y), b.MaxSize.Y)
-		}
+	w, h, err := b.Font.StringSizeWrapped(b.Text, int32(wrapWidth))
+	if err != nil {
+		fmt.Println("failed to measure wrapped text for", b.Name, err)
+		return
+	}
+
+	b.ContentSize.X = int(w) + b.Padding.Left + b.Padding.Right
+	b.ContentSize.Y = int(h) + b.Padding.Top + b.Padding.Bottom
+	// text always wraps into more rows growing downward, regardless of this
+	// box's own (meaningless, for a leaf) Flow - so the axis to grow is
+	// always Y, unless the parent already claimed it via stretch.
+	if !b.stretchedY {
+		b.Size.Y = clampMax(max(b.MinSize.Y, b.ContentSize.Y), b.MaxSize.Y)
 	}
 }
 
-// wrapPass takes the renderer because a wrapped text leaf needs it to rasterize
-// its glyphs into a GPU texture once its final wrap width is known - see
-// updateTextTexture. Boxes with no Text don't touch the renderer at all.
-func (b *Box) wrapPass(renderer *sdl.Renderer) {
+func (b *Box) wrapPass() {
 	// tranverse children first
 	for _, child := range b.Children {
-		child.wrapPass(renderer)
+		child.wrapPass()
 	}
 
 	// wrapping changes the content size from "one line as long as needed" to
@@ -576,9 +490,7 @@ func (b *Box) wrapPass(renderer *sdl.Renderer) {
 	}
 
 	if b.Text != "" && b.Font != nil {
-		b.updateTextTexture(renderer)
-	} else if b.Texture != nil {
-		b.textureSize = Vec2i{X: int(b.Texture.W), Y: int(b.Texture.H)}
+		b.updateTextSize()
 	}
 
 	if b.ContentSize.X > b.Size.X {
@@ -771,16 +683,14 @@ func (b *Box) measurePositionsPass() {
 	}
 }
 
-// Destroy releases this box's cached text texture, recursively, for every box
-// in its subtree. Fonts aren't touched here: they're shared resources owned by
-// whoever loaded them, not by the boxes that reference them - same for a plain
-// image box's Texture, which the box only references (only a text box's
-// Texture is one it rasterized and owns itself).
+// Destroy releases any GPU resources this box's subtree owns itself. Fonts
+// aren't touched here: they're shared resources owned by whoever loaded them,
+// not by the boxes that reference them - same for a plain image box's
+// GPUTexture, which the box only references, not owns (see the GPUTexture
+// field doc). No box owns a GPU resource itself yet - that starts once text
+// draws its own glyphs via the GPU text engine (see gpu.go's TODO) - so this
+// only recurses for now.
 func (b *Box) Destroy() {
-	if b.Texture != nil && b.Text != "" {
-		b.Texture.Destroy()
-		b.Texture = nil
-	}
 	for _, child := range b.Children {
 		child.Destroy()
 	}
@@ -812,14 +722,14 @@ func (b *Box) FindScrollableAt(pt Vec2i) *Box {
 	return nil
 }
 
-func (b *Box) MeasureLayout(renderer *sdl.Renderer) {
+func (b *Box) MeasureLayout() {
 	b.measureFixedSizesPass()
 	b.stretchPass()
-	b.wrapPass(renderer)
+	b.wrapPass()
 	b.measurePositionsPass()
 }
 
-func makeUI(font *ttf.Font, happyFaceTexture *sdl.Texture) *Box {
+func makeUI(font *ttf.Font, happyFaceTexture *sdl.GPUTexture, happyFaceSize Vec2i) *Box {
 	// paragraph wraps to root's width and grows tall enough to fit however many
 	// lines that takes - both driven entirely by its own content, independent of
 	// its sibling below, so there's no risk of the sibling's stretch allocation
@@ -873,9 +783,10 @@ func makeUI(font *ttf.Font, happyFaceTexture *sdl.Texture) *Box {
 	children1 = append(children1, cornerBadge)
 
 	iconBox := &Box{
-		Name:    "happyFace",
-		Texture: happyFaceTexture,
-		MaxSize: Vec2i{X: 40, Y: 40},
+		Name:           "happyFace",
+		GPUTexture:     happyFaceTexture,
+		GPUTextureSize: happyFaceSize,
+		MaxSize:        Vec2i{X: 40, Y: 40},
 	}
 	children1 = append(children1, iconBox)
 
@@ -934,30 +845,21 @@ func main() {
 	}
 	defer font.Close()
 
-	window, renderer, err := sdl.CreateWindowAndRenderer("Flexbox", 500, 500, sdl.WINDOW_RESIZABLE)
+	ctx, err := NewGPUContext("Flexbox", 500, 500)
 	if err != nil {
 		panic(err)
 	}
-	defer renderer.Destroy()
-	defer window.Destroy()
+	defer ctx.Destroy()
 
-	happyFace, err := img.LoadTexture(renderer, "happy-sharp.svg")
+	happyFace, happyFaceSize, err := LoadGPUImage(ctx, "happy-sharp.svg")
 	if err != nil {
 		panic(err)
 	}
-	defer happyFace.Destroy()
+	defer ctx.Device.ReleaseTexture(happyFace)
 
-	// textures don't always come out of LoadTexture with alpha blending enabled
-	// (depends on the source format/loader path) - set it explicitly so
-	// transparent pixels actually composite against whatever is drawn behind
-	// them instead of rendering opaque.
-	if err := happyFace.SetBlendMode(sdl.BLENDMODE_BLEND); err != nil {
-		panic(err)
-	}
-
-	ui := makeUI(font, happyFace)
+	ui := makeUI(font, happyFace, happyFaceSize)
 	defer ui.Destroy()
-	ui.MeasureLayout(renderer)
+	ui.MeasureLayout()
 	// ui.Debug(0)
 
 	sdl.RunLoop(func() error {
@@ -973,7 +875,7 @@ func main() {
 				ui.MinSize.Y = int(event.WindowEvent().Data2)
 				ui.MaxSize.X = int(event.WindowEvent().Data1)
 				ui.MaxSize.Y = int(event.WindowEvent().Data2)
-				ui.MeasureLayout(renderer)
+				ui.MeasureLayout()
 				//fmt.Println("================================")
 				//ui.Debug(0)
 			}
@@ -994,13 +896,37 @@ func main() {
 
 					target.ScrollOffset.X -= int(dx * scrollSpeed)
 					target.ScrollOffset.Y -= int(dy * scrollSpeed)
-					ui.MeasureLayout(renderer)
+					ui.MeasureLayout()
 				}
 			}
 		}
 
-		ui.Render(renderer, nil)
-		renderer.Present()
-		return nil
+		cmdbuf, err := ctx.Device.AcquireCommandBuffer()
+		if err != nil {
+			return err
+		}
+		swap, err := cmdbuf.WaitAndAcquireGPUSwapchainTexture(ctx.Window)
+		if err != nil {
+			return err
+		}
+		if swap != nil {
+			screenW, screenH, err := ctx.Window.SizeInPixels()
+			if err != nil {
+				return err
+			}
+
+			pass := cmdbuf.BeginRenderPass([]sdl.GPUColorTargetInfo{{
+				Texture:    swap.Texture,
+				ClearColor: sdl.FColor{R: 0, G: 0, B: 0, A: 1},
+				LoadOp:     sdl.GPU_LOADOP_CLEAR,
+				StoreOp:    sdl.GPU_STOREOP_STORE,
+			}}, nil)
+
+			ui.Render(ctx, cmdbuf, pass, Vec2i{X: int(screenW), Y: int(screenH)}, nil)
+
+			pass.End()
+		}
+
+		return cmdbuf.Submit()
 	})
 }
