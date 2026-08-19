@@ -154,6 +154,37 @@ func TestEventQueuePushEventProcessedSameDispatch(t *testing.T) {
 	}
 }
 
+// TestEventQueuePressAndClickBubbles covers a composite component (like
+// components.IconButton): a wrapper box registers press/click on itself,
+// but the pointer actually lands on one of its children (an icon or label
+// leaf, here just "leaf"). Press/click must bubble through the whole
+// HitTest path like hover already does, not fire only for the deepest box,
+// or the wrapper never sees the click at all.
+func TestEventQueuePressAndClickBubbles(t *testing.T) {
+	leaf := &Box{Name: "leaf", Position: Vec2i{X: 0, Y: 0}, Size: Vec2i{X: 20, Y: 20}}
+	wrapper := &Box{Name: "wrapper", Position: Vec2i{X: 0, Y: 0}, Size: Vec2i{X: 50, Y: 50}, Children: []*Box{leaf}}
+	root := &Box{Name: "root", Position: Vec2i{X: 0, Y: 0}, Size: Vec2i{X: 200, Y: 200}, Children: []*Box{wrapper}}
+
+	var kinds []EventKind
+	q := NewEventQueue(root)
+	for _, kind := range []EventKind{EventPressDown, EventPressUp, EventClick} {
+		kind := kind
+		q.Register(wrapper, kind, func(target *Box, event PointerEvent) error {
+			kinds = append(kinds, kind)
+			return nil
+		})
+	}
+
+	// pressing and releasing on leaf (a child of wrapper, and the deepest
+	// box HitTest finds) must still fire wrapper's handlers.
+	q.HandlePointerDown(Vec2i{X: 10, Y: 10})
+	q.HandlePointerUp(Vec2i{X: 10, Y: 10})
+	q.Dispatch()
+	if got, want := kinds, []EventKind{EventPressDown, EventPressUp, EventClick}; !kindsEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
 func kindsEqual(got, want []EventKind) bool {
 	if len(got) != len(want) {
 		return false

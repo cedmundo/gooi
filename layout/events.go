@@ -41,17 +41,17 @@ type eventKey struct {
 }
 
 // EventQueue tracks pointer state against a Box tree (the current hover
-// set, the currently-pressed box) and dispatches PointerEvents to
+// set, the currently-pressed path) and dispatches PointerEvents to
 // registered Handlers. HandlePointer* methods enqueue events rather than
 // firing handlers inline; Dispatch drains the queue, so a handler pushing
 // further events via PushEvent is processed within the same Dispatch call
 // instead of recursing.
 type EventQueue struct {
-	root     *Box
-	handlers map[eventKey][]Handler
-	hovered  map[*Box]bool
-	pressed  *Box
-	pending  []PointerEvent
+	root        *Box
+	handlers    map[eventKey][]Handler
+	hovered     map[*Box]bool
+	pressedPath []*Box
+	pending     []PointerEvent
 }
 
 // NewEventQueue creates an EventQueue that hit-tests against root.
@@ -100,30 +100,44 @@ func (q *EventQueue) HandlePointerMotion(pt Vec2i) {
 }
 
 // HandlePointerDown re-hit-tests root at pt and, if it hit anything, arms
-// the topmost (frontmost) box as pressed and enqueues PressDown for it.
+// the whole hit path as pressed and enqueues PressDown for every box on it
+// - same whole-path bubbling as HandlePointerMotion, not just the topmost
+// box: a composite component (e.g. IconButton) registers press/click
+// against its own outer box, which sits partway up the path from whichever
+// leaf (icon or label) the pointer actually lands on, not at the very end
+// of it.
 func (q *EventQueue) HandlePointerDown(pt Vec2i) {
 	path := q.root.HitTest(pt)
 	if len(path) == 0 {
 		return
 	}
-	target := path[len(path)-1]
-	q.pressed = target
-	q.pending = append(q.pending, PointerEvent{Kind: EventPressDown, Target: target, Point: pt, Path: path, Queue: q})
+	q.pressedPath = path
+	for _, b := range path {
+		q.pending = append(q.pending, PointerEvent{Kind: EventPressDown, Target: b, Point: pt, Path: path, Queue: q})
+	}
 }
 
-// HandlePointerUp enqueues PressUp for whichever box HandlePointerDown last
-// armed, plus Click if the pointer is still over that same box when
-// released.
+// HandlePointerUp enqueues PressUp for every box HandlePointerDown last
+// armed, plus Click for whichever of those boxes are still under the
+// pointer at release.
 func (q *EventQueue) HandlePointerUp(pt Vec2i) {
-	if q.pressed == nil {
+	if q.pressedPath == nil {
 		return
 	}
-	target := q.pressed
-	q.pressed = nil
+	pressedPath := q.pressedPath
+	q.pressedPath = nil
+
 	path := q.root.HitTest(pt)
-	q.pending = append(q.pending, PointerEvent{Kind: EventPressUp, Target: target, Point: pt, Path: path, Queue: q})
-	if len(path) > 0 && path[len(path)-1] == target {
-		q.pending = append(q.pending, PointerEvent{Kind: EventClick, Target: target, Point: pt, Path: path, Queue: q})
+	stillHit := make(map[*Box]bool, len(path))
+	for _, b := range path {
+		stillHit[b] = true
+	}
+
+	for _, b := range pressedPath {
+		q.pending = append(q.pending, PointerEvent{Kind: EventPressUp, Target: b, Point: pt, Path: path, Queue: q})
+		if stillHit[b] {
+			q.pending = append(q.pending, PointerEvent{Kind: EventClick, Target: b, Point: pt, Path: path, Queue: q})
+		}
 	}
 }
 
