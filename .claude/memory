@@ -227,15 +227,24 @@ opens at cursor, pick an item runs its handler and closes, left-click
 elsewhere closes) verified via headless-X screenshots in
 `cmd/component-select-example` and `cmd/component-contextmenu-example`.
 
-**Also noticed, not fixed (pre-existing, out of scope)**: `go test ./...`
-has a flaky test, `TestEventQueueHoverBubblesAndLeaves`
-(`layout/events_test.go`) - `HandlePointerMotion`'s `for b := range
-q.hovered` loop iterates a `map[*Box]bool` in Go's randomized order, but
-the test asserts an exact leave-event order. Confirmed via `git stash` that
-it fails identically on `HEAD` with none of this session's changes applied
-- not a regression, just never caught before. Worth a real fix (sort
-`q.hovered`'s keys, or track hover order in a slice alongside the map)
-next time someone's touching `layout/events.go`.
+**Flaky hover-order test fixed (2026-08-19, right after the note above was
+written).** Root cause was exactly as suspected: `HandlePointerMotion`
+computed HoverLeave events by ranging directly over the `hovered
+map[*Box]bool`, and Go's map iteration order is intentionally randomized -
+`TestEventQueueHoverBubblesAndLeaves` asserted an exact leave order
+(`root, mid, leaf`) that only sometimes came out that way. Fix: added a
+`hoveredPath []*Box` field alongside `hovered` (`layout/events.go`) that
+just stores the previous call's `path` slice (already root-to-leaf, no
+extra work to produce - `HitTest` already returns it that way) purely so
+the leave-loop can range over *that* instead of the map - `hovered` itself
+is kept only for its O(1) "is this box still in `next`" membership checks,
+which don't care about order. Verified with `go test ./layout/... -run
+TestEventQueueHoverBubblesAndLeaves -count=200` (previously flaked within
+a handful of runs) and `go test ./... -count=20` for the whole suite -
+both clean. This is the general shape worth remembering for any future
+"iterate a set of boxes and the order matters" code in this engine: keep
+an ordered slice alongside the map rather than relying on map iteration
+order at all, even when it happens to look fine in casual testing.
 
 ## Next up
 
@@ -245,7 +254,6 @@ widget still unbuilt - probably hover-triggered via `EventHoverEnter`/
 (needs keyboard/text-entry handling the engine has no concept of yet - no
 `EventKind` for key input at all, though `EventContextMenu` is a precedent
 for adding a narrowly-scoped new event kind without breaking existing
-demos); fixing the flaky hover-order test noted above. SDF boxes (rounded
-corners, borders, circles as real primitives instead of the nested-box/
-inset tricks used so far) are the deferred visual upgrade sitting behind
-most of this.
+demos). SDF boxes (rounded corners, borders, circles as real primitives
+instead of the nested-box/inset tricks used so far) are the deferred
+visual upgrade sitting behind most of this.

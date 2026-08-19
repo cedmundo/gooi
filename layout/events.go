@@ -49,9 +49,17 @@ type eventKey struct {
 // further events via PushEvent is processed within the same Dispatch call
 // instead of recursing.
 type EventQueue struct {
-	root        *Box
-	handlers    map[eventKey][]Handler
+	root     *Box
+	handlers map[eventKey][]Handler
+	// hovered mirrors hoveredPath as a set, for O(1) "is b still hovered"
+	// membership checks; hoveredPath is the same boxes in the root-to-leaf
+	// order HitTest produced them, kept only so HandlePointerMotion can
+	// iterate them deterministically when computing HoverLeave - ranging
+	// over hovered directly would work too, but Go's map iteration order is
+	// intentionally randomized, which once made HoverLeave fire in a
+	// different order every run.
 	hovered     map[*Box]bool
+	hoveredPath []*Box
 	pressedPath []*Box
 	pending     []PointerEvent
 }
@@ -83,7 +91,10 @@ func (q *EventQueue) PushEvent(kind EventKind, target *Box) {
 // HoverLeave for every box whose membership in the hit path changed since
 // the last call - every box along the path counts as hovered (CSS
 // :hover-like bubbling: hovering a button also hovers its containing
-// panel), not just the topmost one.
+// panel), not just the topmost one. Both HoverEnter and HoverLeave fire in
+// root-to-leaf order (HoverEnter because path already is; HoverLeave
+// because it iterates hoveredPath, not the hovered map - see that field's
+// doc comment) so the order is deterministic run to run.
 func (q *EventQueue) HandlePointerMotion(pt Vec2i) {
 	path := q.root.HitTest(pt)
 	next := make(map[*Box]bool, len(path))
@@ -93,12 +104,13 @@ func (q *EventQueue) HandlePointerMotion(pt Vec2i) {
 			q.pending = append(q.pending, PointerEvent{Kind: EventHoverEnter, Target: b, Point: pt, Path: path, Queue: q})
 		}
 	}
-	for b := range q.hovered {
+	for _, b := range q.hoveredPath {
 		if !next[b] {
 			q.pending = append(q.pending, PointerEvent{Kind: EventHoverLeave, Target: b, Point: pt, Path: path, Queue: q})
 		}
 	}
 	q.hovered = next
+	q.hoveredPath = path
 }
 
 // HandlePointerDown re-hit-tests root at pt and, if it hit anything, arms
