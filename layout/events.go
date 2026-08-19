@@ -14,6 +14,7 @@ const (
 	EventPressDown
 	EventPressUp
 	EventClick
+	EventChange
 	EventCustom
 )
 

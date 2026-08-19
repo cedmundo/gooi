@@ -1,0 +1,128 @@
+# gooi session notes
+
+Running notes across sessions - what's been built, why, and what's next.
+Update this file at the end of a working session rather than letting it go
+stale.
+
+## Where things stand (as of 2026-08-19)
+
+Renamed from `layout-engine`; module is `github.com/cedmundo/gooi`.
+
+Package layout:
+- `layout/` - the engine. Box tree, layout passes (measure/stretch/wrap/
+  position), GPU rendering (SDL3 GPU API), HitTest, EventQueue.
+- `components/` - concrete widgets built on layout: Style (shared theme
+  value), Fonts/Icons (resource caches), Label, Button, IconLabel,
+  IconButton, Checkbox, RadioGroup/RadioButton.
+- `cmd/example-layout` - raw layout engine demo (no components).
+- `cmd/component-label-example`, `cmd/component-button-example`,
+  `cmd/component-icon-example`, `cmd/component-checkbox-example` - one demo
+  binary per component (or closely-related group of components).
+- `resources/` - fonts/images. `layout/shaders/` - HLSL source + compiled
+  SPIR-V (rebuild via `make shaders`, needs `shadercross`/`spirv-opt`).
+
+### Established conventions worth remembering
+
+- **Style is one shared struct** (`components/style.go`), not per-component
+  types - build one as a theme, pass it to every component constructor.
+  Background/HoverBackground/PressedBackground and their TextColor
+  counterparts all use a "zero-alpha means unset, fall back to the normal
+  value" convention (`EffectiveHoverBackground()` etc.) - same spirit as the
+  engine's own Grow/Shrink/MaxSize zero-means-default convention.
+- **Structural properties (MinSize/MaxSize/Overflow/CrossResize/...) are
+  never part of Style** - components return a plain `*layout.Box` and the
+  caller sets those directly on it after construction, same as the original
+  demo boxes always did.
+- **Resource caches mirror each other**: `Fonts` (path+size -> `*ttf.Font`)
+  and `Icons` (path -> `*sdl.GPUTexture`+size) both cache-on-first-use and
+  have a `Close()` releasing everything, called once via `defer` in `main`.
+- **Interactive components share two unexported helpers**
+  (`components/label.go`'s `buildTextBox`, `components/button.go`'s
+  `wireInteractive`) instead of each duplicating hover/press/click wiring.
+  `wireInteractive` takes the hit box, the background-swap target box, and
+  the text-color-swap target box as *separate* parameters specifically so a
+  composite component (IconButton) can register interactivity on an outer
+  wrapper while only recoloring an inner label - a plain Button just passes
+  itself for all three.
+- **Demos are the test suite for anything SDL/GPU-touching.** `go test
+  ./...` is deliberately 100% SDL-free (only `layout/` has tests, pure
+  Go/geometry, no display needed) - verified manually instead via a
+  headless X session (`$DISPLAY=:0` is available here) using `xdotool` +
+  ImageMagick's `import` for screenshots. **Gotcha**: `xdotool click`/
+  `mousedown`/`mouseup` silently do nothing when given `--window <id>` -
+  only `mousemove --window` actually works; move first, then
+  click/mousedown/mouseup with no `--window` flag.
+- Every new command binary needs its assets referenced as
+  `resources/...` (relative paths, assumes cwd = repo root, i.e. run via
+  `go run ./cmd/whatever` from the repo root).
+
+### Two real bugs found and fixed this session (not just features)
+
+1. `Box.TextColor` was never applied anywhere - the GPU text pipeline
+   reused the plain image-sampling shader with no color uniform. Fixed by
+   adding a dedicated `text.frag.hlsl` + wiring a color uniform through
+   `drawText` (`layout/gpu.go`).
+2. `EventQueue.HandlePointerDown/Up` only fired press/click for the single
+   topmost `HitTest` box, not the whole path - broke any composite
+   component (like `IconButton`) that registers interactivity on an outer
+   wrapper while a child (icon/label) is what's actually under the pointer.
+   Fixed by bubbling press/click through the whole path, same as hover
+   already did (`layout/events.go`).
+
+Both are the kind of thing worth checking for again if a new component's
+demo "looks right" in a screenshot but doesn't actually react - verify the
+*interaction*, not just the static render.
+
+### Checkbox/RadioGroup (2026-08-19): the persistent-state pattern
+
+First components with state the app reads/writes across renders, not just
+Button's transient closure-only hover/press. Settled shape, meant to be the
+template `TextInput`/`Select` reuse later:
+
+- Each stateful component returns a small typed `*XState` struct alongside
+  its `*layout.Box` - a public field for direct reads (`CheckboxState.
+  Checked`), mutated only through a `SetX` method that restyles the box
+  *and* fires the new `EventChange` `EventKind` in the same step, so
+  pointer-driven and app-driven changes can't desync. Direct field writes
+  are a documented footgun (skips restyle + event), not prevented at the
+  type level.
+- `EventChange` needed zero new `EventQueue` plumbing - it's just another
+  `EventKind` const, dispatched through the existing `PushEvent`/`Register`
+  machinery (the `EventCustom` test in `layout/events_test.go` already
+  proved this path works for events not tied to a hit-test).
+- `RadioGroup` (`components/radio.go`) owns its `*EventQueue` itself,
+  passed once at `NewRadioGroup` - a deliberate deviation from Button/
+  IconButton's per-call `queue` param, because the *group*, not any single
+  button, owns the exclusivity logic (selecting one member un-selects
+  whichever sibling was previously selected, restyling both and firing
+  `EventChange` on both rows - same both-sides-of-a-transition shape as
+  HoverEnter/HoverLeave).
+- Visual answer to "no border/circle primitive": faked a border by nesting
+  a `fill` box inside a fixed-size `frame` box colored `style.TextColor`,
+  inset via `frame.Padding` (`components/toggle.go`'s `toggleRowBoxes`,
+  shared by both components like `iconLabelBoxes` is shared by IconLabel/
+  IconButton). **Gotcha the Plan-agent review caught before it shipped
+  broken**: a childless `fill` box collapses to 0x0 under fit-content
+  sizing - it needs explicit `LineResize/CrossResize: ResizeStretch` to
+  actually fill `frame`'s inset content box, and `frame` needs
+  `MinSize == MaxSize` (not just `MaxSize`, which is only a ceiling) to
+  hold its footprint instead of shrinking to fit its (initially
+  collapsing) child.
+- RadioButton reuses Checkbox's exact square indicator (just a smaller
+  inset on `fill` so it doesn't look pixel-identical) - there's still no
+  circle primitive and no image-generation tool in this environment to
+  make ring/dot PNG assets. Known, accepted v1 gap, not an oversight;
+  revisit once SDF lands or someone supplies circle assets for the `Icons`
+  cache.
+
+## Next up
+
+Nothing planned yet. Likely candidates given the `CheckboxState`/
+`RadioGroup` state pattern above: **TextInput** (needs keyboard/text-entry
+handling the engine has no concept of yet - no `EventKind` for key input at
+all) and **Select** (dropdown - needs an open/closed transient UI state on
+top of a persistent selected-value state, plus the same square-frame vs.
+"should be a chevron/circle" visual gap Checkbox/RadioButton hit). SDF
+boxes (rounded corners, borders, circles as real primitives instead of the
+nested-box/inset tricks above) are the deferred visual upgrade sitting
+behind most of this.

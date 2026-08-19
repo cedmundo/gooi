@@ -25,6 +25,11 @@ type Style struct {
 	HoverTextColor   layout.Color
 	PressedTextColor layout.Color
 
+	// CheckColor is the checked-state fill for Checkbox/RadioButton
+	// indicators - same zero-alpha-means-unset convention as the other
+	// state colors, falling back to TextColor via EffectiveCheckColor.
+	CheckColor layout.Color
+
 	Padding layout.Rect4i
 }
 
@@ -59,4 +64,13 @@ func (s Style) EffectivePressedTextColor() layout.Color {
 		return s.TextColor
 	}
 	return s.PressedTextColor
+}
+
+// EffectiveCheckColor resolves CheckColor's zero-means-unset convention,
+// falling back to TextColor.
+func (s Style) EffectiveCheckColor() layout.Color {
+	if s.CheckColor.A == 0 {
+		return s.TextColor
+	}
+	return s.CheckColor
 }
