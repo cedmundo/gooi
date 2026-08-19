@@ -153,6 +153,16 @@ const (
 	AlignStart  Alignment = "start"
 	AlignCenter           = "center"
 	AlignEnd              = "end"
+
+	// The three below are meaningful only for LineAlign (CSS justify-content
+	// has them; align-items/align-self and CrossAlign/AlignSelf don't) - they
+	// distribute the line's free space *between* children instead of
+	// positioning the whole block. Used anywhere else, axisAlignOffset
+	// doesn't recognize them and falls through to its Start-like default, the
+	// same graceful degradation any unrecognized Alignment value already gets.
+	AlignSpaceBetween = "space-between"
+	AlignSpaceAround  = "space-around"
+	AlignSpaceEvenly  = "space-evenly"
 )
 
 const (
@@ -713,6 +723,34 @@ func axisAlignOffset(align Alignment, size, childrenSize, padNear, padFar int) i
 	}
 }
 
+// justifyOffsets is axisAlignOffset's line-axis counterpart, extended to
+// cover justify-content's space-between/around/evenly: instead of a single
+// offset positioning the whole n-children block (childrenSize, gaps
+// included via the declared gap), these spread the line's leftover free
+// space as *extra* spacing between children, on top of gap - so a declared
+// Gap still acts as a spacing floor rather than being ignored, matching how
+// CSS's gap property composes with justify-content today. Start/Center/End
+// are unchanged from axisAlignOffset: a single offset, gap untouched between
+// every pair.
+func justifyOffsets(align Alignment, size, childrenSize, n, gap, padNear, padFar int) (start, betweenGap int) {
+	free := max(0, size-childrenSize-padNear-padFar)
+	switch align {
+	case AlignSpaceBetween:
+		if n <= 1 {
+			return padNear, gap
+		}
+		return padNear, gap + free/(n-1)
+	case AlignSpaceAround:
+		slot := free / max(n, 1)
+		return padNear + slot/2, gap + slot
+	case AlignSpaceEvenly:
+		g := free / (n + 1)
+		return padNear + g, gap + g
+	default:
+		return axisAlignOffset(align, size, childrenSize, padNear, padFar), gap
+	}
+}
+
 // effectiveCrossAlign is child's own AlignSelf if set, falling back to
 // parent's CrossAlign otherwise. Can't just pass child.AlignSelf straight to
 // axisAlignOffset: "" needs to mean "inherit whatever the parent chose", not
@@ -766,11 +804,13 @@ func (b *Box) measureWrapPositionsPass() {
 		lineSize := lineLineSize(line, b.Flow, b.Gap)
 		lineCross := lineCrossSize(line, b.Flow)
 
-		var lineOffset int
+		var lineOffset, betweenGap int
 		if b.Flow == FlowHorizontal {
-			lineOffset = axisAlignOffset(b.LineAlign, b.Size.X, lineSize, b.Padding.Left, b.Padding.Right) - b.ScrollOffset.X
+			lineOffset, betweenGap = justifyOffsets(b.LineAlign, b.Size.X, lineSize, len(line), b.Gap, b.Padding.Left, b.Padding.Right)
+			lineOffset -= b.ScrollOffset.X
 		} else {
-			lineOffset = axisAlignOffset(b.LineAlign, b.Size.Y, lineSize, b.Padding.Top, b.Padding.Bottom) - b.ScrollOffset.Y
+			lineOffset, betweenGap = justifyOffsets(b.LineAlign, b.Size.Y, lineSize, len(line), b.Gap, b.Padding.Top, b.Padding.Bottom)
+			lineOffset -= b.ScrollOffset.Y
 		}
 
 		var siblingOffset int
@@ -789,11 +829,11 @@ func (b *Box) measureWrapPositionsPass() {
 			if b.Flow == FlowHorizontal {
 				child.Position.X = b.Position.X + lineOffset + siblingOffset
 				child.Position.Y = b.Position.Y + crossOffset + childCrossOffset
-				siblingOffset += child.Size.X + b.Gap
+				siblingOffset += child.Size.X + betweenGap
 			} else {
 				child.Position.Y = b.Position.Y + lineOffset + siblingOffset
 				child.Position.X = b.Position.X + crossOffset + childCrossOffset
-				siblingOffset += child.Size.Y + b.Gap
+				siblingOffset += child.Size.Y + betweenGap
 			}
 
 			child.measurePositionsPass()
@@ -868,10 +908,11 @@ func (b *Box) measurePositionsPass() {
 		lineChildrenSize -= b.Gap
 	}
 
+	var betweenGap int
 	if b.Flow == FlowHorizontal {
-		lineOffset = axisAlignOffset(b.LineAlign, b.Size.X, lineChildrenSize, b.Padding.Left, b.Padding.Right)
+		lineOffset, betweenGap = justifyOffsets(b.LineAlign, b.Size.X, lineChildrenSize, len(flowChildren), b.Gap, b.Padding.Left, b.Padding.Right)
 	} else {
-		lineOffset = axisAlignOffset(b.LineAlign, b.Size.Y, lineChildrenSize, b.Padding.Top, b.Padding.Bottom)
+		lineOffset, betweenGap = justifyOffsets(b.LineAlign, b.Size.Y, lineChildrenSize, len(flowChildren), b.Gap, b.Padding.Top, b.Padding.Bottom)
 	}
 
 	// Move each child to its position relative to its parent and its sibblings,
@@ -890,11 +931,11 @@ func (b *Box) measurePositionsPass() {
 		if b.Flow == FlowHorizontal {
 			child.Position.X = b.Position.X + lineOffset + siblingOffset - b.ScrollOffset.X
 			child.Position.Y = b.Position.Y + crossOffset - b.ScrollOffset.Y
-			siblingOffset += child.Size.X + b.Gap
+			siblingOffset += child.Size.X + betweenGap
 		} else {
 			child.Position.Y = b.Position.Y + lineOffset + siblingOffset - b.ScrollOffset.Y
 			child.Position.X = b.Position.X + crossOffset - b.ScrollOffset.X
-			siblingOffset += child.Size.Y + b.Gap
+			siblingOffset += child.Size.Y + betweenGap
 		}
 
 		// Tranverse children, applying the position transformation downwards
@@ -969,6 +1010,28 @@ func fixedNaturalBox(name string, color Color, naturalWidth, minWidth int, shrin
 		MinSize:  Vec2i{X: minWidth, Y: 44},
 		Shrink:   shrink,
 		Children: []*Box{spacer},
+	}
+}
+
+// justifyRow is a fixed-width row of four small blocks under the given
+// LineAlign, with a small declared Gap - deliberately kept nonzero so the
+// demo also shows Gap acting as a spacing floor under space-between/around/
+// evenly, not just the classic zero-gap case.
+func justifyRow(name string, align Alignment, color Color) *Box {
+	children := make([]*Box, 4)
+	for i := range children {
+		children[i] = &Box{Name: fmt.Sprintf("%s-%d", name, i), Color: color, MinSize: Vec2i{X: 40, Y: 28}}
+	}
+	return &Box{
+		Name:       name,
+		Color:      Color{R: 35, G: 35, B: 45, A: 255},
+		Flow:       FlowHorizontal,
+		LineAlign:  align,
+		CrossAlign: AlignStart,
+		MinSize:    Vec2i{X: 444, Y: 40},
+		MaxSize:    Vec2i{X: 444, Y: 40},
+		Gap:        4,
+		Children:   children,
 	}
 }
 
@@ -1187,15 +1250,35 @@ func makeUI(font *ttf.Font, happyFaceTexture *sdl.GPUTexture, happyFaceSize Vec2
 		},
 	}
 
+	// justifyDemo stacks three rows of four identical-sized blocks, one per
+	// space-* LineAlign mode, so the different distribution patterns (and Gap
+	// acting as a spacing floor under all three) are directly comparable.
+	justifyDemo := &Box{
+		Name:       "justifyDemo",
+		Color:      Color{R: 45, G: 45, B: 55, A: 255},
+		Flow:       FlowVertical,
+		LineAlign:  AlignStart,
+		CrossAlign: AlignStart,
+		MinSize:    Vec2i{X: 460, Y: 152},
+		MaxSize:    Vec2i{X: 460, Y: 152},
+		Padding:    Rect4i{Top: 8, Left: 8, Right: 8, Bottom: 8},
+		Gap:        8,
+		Children: []*Box{
+			justifyRow("justify-between", AlignSpaceBetween, Color{R: 90, G: 170, B: 220, A: 255}),
+			justifyRow("justify-around", AlignSpaceAround, Color{R: 220, G: 140, B: 90, A: 255}),
+			justifyRow("justify-evenly", AlignSpaceEvenly, Color{R: 150, G: 200, B: 100, A: 255}),
+		},
+	}
+
 	root := &Box{
 		Name:     "root",
 		Color:    Color{R: 30, G: 30, B: 30, A: 255},
 		Flow:     FlowVertical,
-		MinSize:  Vec2i{X: 500, Y: 1030},
-		MaxSize:  Vec2i{X: 500, Y: 1030},
+		MinSize:  Vec2i{X: 500, Y: 1192},
+		MaxSize:  Vec2i{X: 500, Y: 1192},
 		Padding:  Rect4i{Top: 10, Bottom: 10, Left: 10, Right: 10},
 		Gap:      10,
-		Children: []*Box{paragraph, a, vScroll, hScroll, growDemo, shrinkDemo, pctDemo, alignSelfDemo},
+		Children: []*Box{paragraph, a, vScroll, hScroll, growDemo, shrinkDemo, pctDemo, alignSelfDemo, justifyDemo},
 	}
 	return root
 }
@@ -1229,7 +1312,7 @@ func main() {
 	}
 	defer font.Close()
 
-	ctx, err := NewGPUContext("Flexbox", 500, 1030)
+	ctx, err := NewGPUContext("Flexbox", 500, 1192)
 	if err != nil {
 		panic(err)
 	}
