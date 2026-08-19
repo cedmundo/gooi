@@ -1,4 +1,4 @@
-module layout-engine
+module github.com/cedmundo/gooi
 
 go 1.25.0
 

@@ -1,5 +1,5 @@
-SHADER_SRC := $(wildcard shaders/source/*.hlsl)
-SHADER_SPV := $(patsubst shaders/source/%.hlsl,shaders/compiled/spirv/%.spv,$(SHADER_SRC))
+SHADER_SRC := $(wildcard layout/shaders/source/*.hlsl)
+SHADER_SPV := $(patsubst layout/shaders/source/%.hlsl,layout/shaders/compiled/spirv/%.spv,$(SHADER_SRC))
 
 .PHONY: shaders
 shaders: $(SHADER_SPV)
@@ -10,10 +10,10 @@ shaders: $(SHADER_SPV)
 # requirement, but it's a spec violation the Vulkan validation layer correctly
 # flags, and a real portability risk on a stricter driver/backend. spirv-opt's
 # --trim-capabilities pass strips capabilities the shader doesn't actually use.
-shaders/compiled/spirv/%.vert.spv: shaders/source/%.vert.hlsl
+layout/shaders/compiled/spirv/%.vert.spv: layout/shaders/source/%.vert.hlsl
 	shadercross $< -s HLSL -d SPIRV -t vertex -e main -o $@
 	spirv-opt --trim-capabilities $@ -o $@
 
-shaders/compiled/spirv/%.frag.spv: shaders/source/%.frag.hlsl
+layout/shaders/compiled/spirv/%.frag.spv: layout/shaders/source/%.frag.hlsl
 	shadercross $< -s HLSL -d SPIRV -t fragment -e main -o $@
 	spirv-opt --trim-capabilities $@ -o $@
