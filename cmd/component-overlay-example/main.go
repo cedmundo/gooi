@@ -33,11 +33,11 @@ func mustButton(fonts *components.Fonts, queue *layout.EventQueue, text string, 
 	return button
 }
 
-// makeUI builds the queue before the button/panel, since they register
+// makeUI builds the queue before the button/overlay, since they register
 // their own handlers against it during construction - root is filled in
 // with its real Children only after everything referencing it already
 // holds a pointer to it. The trigger button is pinned near the bottom-right
-// corner of the window (PositionAbsolute) so opening the panel below it
+// corner of the window (PositionAbsolute) so opening the overlay below it
 // would run off-screen at the default down-right growth - exercising
 // OpenAt's flip/clamp logic, not just the happy path.
 func makeUI(fonts *components.Fonts, ctx *layout.GPUContext) (*layout.Box, *layout.EventQueue) {
@@ -47,8 +47,8 @@ func makeUI(fonts *components.Fonts, ctx *layout.GPUContext) (*layout.Box, *layo
 		TextColor: layout.Color{R: 230, G: 230, B: 230, A: 255},
 		Padding:   itemPadding,
 	}
-	panelBox := &layout.Box{
-		Name:    "panel",
+	overlayBox := &layout.Box{
+		Name:    "overlay",
 		Flow:    layout.FlowVertical,
 		Color:   layout.Color{R: 55, G: 55, B: 60, A: 255},
 		Padding: layout.Rect4i{Top: 6, Bottom: 6, Left: 4, Right: 4},
@@ -69,7 +69,7 @@ func makeUI(fonts *components.Fonts, ctx *layout.GPUContext) (*layout.Box, *layo
 	}
 
 	queue := layout.NewEventQueue(root)
-	panel := components.NewPanel(root, queue, panelBox, 100)
+	overlay := components.NewOverlay(root, queue, overlayBox, 100)
 
 	buttonStyle := components.Style{
 		FontPath:          fontPath,
@@ -83,11 +83,11 @@ func makeUI(fonts *components.Fonts, ctx *layout.GPUContext) (*layout.Box, *layo
 
 	var trigger *layout.Box
 	trigger = mustButton(fonts, queue, "Options", buttonStyle, func(target *layout.Box, event layout.PointerEvent) error {
-		if panel.Open {
-			panel.Close()
+		if overlay.Open {
+			overlay.Close()
 		} else {
 			near, far := components.AnchorBelow(trigger)
-			panel.OpenAt(ctx.TextEngine, near, far)
+			overlay.OpenAt(ctx.TextEngine, near, far)
 		}
 		return nil
 	})
@@ -95,7 +95,7 @@ func makeUI(fonts *components.Fonts, ctx *layout.GPUContext) (*layout.Box, *layo
 	trigger.AnchorX = layout.AlignEnd
 	trigger.AnchorY = layout.AlignEnd
 
-	panel.CloseOnOutsideClick(trigger)
+	overlay.CloseOnOutsideClick(trigger)
 
 	root.Children = []*layout.Box{trigger}
 	return root, queue
@@ -120,7 +120,7 @@ func main() {
 	fonts := components.NewFonts()
 	defer fonts.Close()
 
-	ctx, err := layout.NewGPUContext("Panel Example", 360, 240)
+	ctx, err := layout.NewGPUContext("Overlay Example", 360, 240)
 	if err != nil {
 		panic(err)
 	}

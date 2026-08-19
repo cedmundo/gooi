@@ -13,12 +13,12 @@ Package layout:
   position), GPU rendering (SDL3 GPU API), HitTest, EventQueue.
 - `components/` - concrete widgets built on layout: Style (shared theme
   value), Fonts/Icons (resource caches), Label, Button, IconLabel,
-  IconButton, Checkbox, RadioGroup/RadioButton, Panel (relative overlay
+  IconButton, Checkbox, RadioGroup/RadioButton, Overlay (relative overlay
   primitive - see below).
 - `cmd/example-layout` - raw layout engine demo (no components).
 - `cmd/component-label-example`, `cmd/component-button-example`,
   `cmd/component-icon-example`, `cmd/component-checkbox-example`,
-  `cmd/component-panel-example` - one demo binary per component (or
+  `cmd/component-overlay-example` - one demo binary per component (or
   closely-related group of components).
 - `resources/` - fonts/images. `layout/shaders/` - HLSL source + compiled
   SPIR-V (rebuild via `make shaders`, needs `shadercross`/`spirv-opt`).
@@ -117,14 +117,21 @@ template `TextInput`/`Select` reuse later:
   revisit once SDF lands or someone supplies circle assets for the `Icons`
   cache.
 
-### Panel (2026-08-19): overlay primitive for tooltips/dropdown/context menus
+### Overlay (2026-08-19): relative overlay primitive for tooltips/dropdown/context menus
+
+Named `Panel` at first, renamed to `Overlay` the same session - "Panel"
+reads as a plain grouping container in most toolkits (Swing's `JPanel`,
+a settings panel), not something that escapes clipping, floats above
+everything, and auto-repositions; `Overlay` matches that behavior without
+breaking the codebase's short-concrete-noun naming style the way a fully
+descriptive name like `RelativeOverlay` would have.
 
 `layout.Box.Render` (`layout/gpu.go`) unconditionally narrows the GPU
 scissor rect to every box's own bounds before recursing into children, and
 `HitTest` can only reach a child once its parent's own `Contains(pt)`
 already passed - so anything nested normally (a dropdown under a button
-inside a padded panel, say) is clipped to *every* ancestor's bounds, no
-escape hatch. Fix was structural, not a new engine primitive: attach
+inside a padded container, say) is clipped to *every* ancestor's bounds,
+no escape hatch. Fix was structural, not a new engine primitive: attach
 overlay content directly under `root` (skipping its logical anchor) so
 it's only ever clipped by the window edge, with a high `ZIndex` so it
 paints on top and wins hit-testing first (`paintOrder` is shared by
@@ -132,39 +139,39 @@ paints on top and wins hit-testing first (`paintOrder` is shared by
 `PositionAbsolute`/`Offset`/`AnchorX`/`AnchorY` machinery - **no new
 `layout.Box` field was needed**.
 
-`components/panel.go`: `PanelState` (`Open bool` + unexported
+`components/overlay.go`: `OverlayState` (`Open bool` + unexported
 box/root/queue) is the persistent-state pattern from Checkbox/RadioGroup
 again, but with a twist - `OpenAt(textEngine, near, far)` calls
 `root.MeasureLayout` itself (twice: once position-independent to learn the
-panel's own `Size`, once after `Offset` is corrected so `Position`
+overlay's own `Size`, once after `Offset` is corrected so `Position`
 propagates), because placement genuinely *is* a layout computation here,
 not just a restyle like `SetChecked`. `near`/`far` let a flip (when the
-panel wouldn't fit growing down/right from `near`) align to the anchor's
+overlay wouldn't fit growing down/right from `near`) align to the anchor's
 *far* edge instead of mirroring around the same near point - `AnchorBelow`
 returns the anchor's bottom-left/top-right pair for this; `AtPoint`
 collapses both to the same coordinate for a context-menu-at-cursor, where
 there's no opposite edge to flip against. `CloseOnOutsideClick(ignore
 ...*Box)` registers on root's own `EventPressDown` (fires before anything
 further down the same hit-path, root-to-leaf enqueue + FIFO dispatch) -
-**must** be passed the panel's own trigger/anchor box as `ignore`, or a
-click meant to toggle the panel via the anchor's own handler observes it
+**must** be passed the overlay's own trigger/anchor box as `ignore`, or a
+click meant to toggle the overlay via the anchor's own handler observes it
 already closed by this handler first and re-opens instead of toggling
 shut. All three interactions (open with flip, toggle-close via the anchor,
 close via outside click) verified working in
-`cmd/component-panel-example`'s headless-X screenshots, not just the
-static render.
+`cmd/component-overlay-example`'s headless-X screenshots, not just the
+static render - and re-verified after the Panel->Overlay rename.
 
 Deliberately out of scope this pass: `Tooltip`/`DropdownMenu`/
-`ContextMenu` convenience components (thin `Panel` + trigger wrappers) -
-natural follow-ups now that `Panel` itself is proven.
+`ContextMenu` convenience components (thin `Overlay` + trigger wrappers) -
+natural follow-ups now that `Overlay` itself is proven.
 
 ## Next up
 
 Nothing planned yet. Likely candidates: the `Tooltip`/`DropdownMenu`/
-`ContextMenu` wrappers `Panel` was built for but doesn't itself provide;
+`ContextMenu` wrappers `Overlay` was built for but doesn't itself provide;
 **TextInput** (needs keyboard/text-entry handling the engine has no concept
 of yet - no `EventKind` for key input at all); **Select** (dropdown -
-combines Panel's open/closed overlay with a persistent selected-value
+combines Overlay's open/closed state with a persistent selected-value
 state, same square-frame vs. "should be a chevron/circle" visual gap
 Checkbox/RadioButton hit). SDF boxes (rounded corners, borders, circles as
 real primitives instead of the nested-box/inset tricks used so far) are
