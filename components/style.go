@@ -13,12 +13,17 @@ type Style struct {
 
 	// Background is a component's normal fill. HoverBackground/
 	// PressedBackground are optional overrides for components with
-	// interactive states (e.g. a future Button, driven by Box.HitTest) - an
-	// unset (zero-alpha) override falls back to Background. Label ignores
-	// both.
+	// interactive states (e.g. Button, driven by Box.HitTest via an
+	// EventQueue) - an unset (zero-alpha) override falls back to
+	// Background. HoverTextColor/PressedTextColor are TextColor's
+	// counterpart, same fallback convention. Label ignores all four state
+	// fields; Button uses all four.
 	Background        layout.Color
 	HoverBackground   layout.Color
 	PressedBackground layout.Color
+
+	HoverTextColor   layout.Color
+	PressedTextColor layout.Color
 
 	Padding layout.Rect4i
 }
@@ -37,4 +42,21 @@ func (s Style) EffectivePressedBackground() layout.Color {
 		return s.Background
 	}
 	return s.PressedBackground
+}
+
+// EffectiveHoverTextColor/EffectivePressedTextColor are
+// EffectiveHoverBackground/EffectivePressedBackground's counterpart for
+// TextColor.
+func (s Style) EffectiveHoverTextColor() layout.Color {
+	if s.HoverTextColor.A == 0 {
+		return s.TextColor
+	}
+	return s.HoverTextColor
+}
+
+func (s Style) EffectivePressedTextColor() layout.Color {
+	if s.PressedTextColor.A == 0 {
+		return s.TextColor
+	}
+	return s.PressedTextColor
 }
