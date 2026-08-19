@@ -68,6 +68,26 @@ type Box struct {
 	CrossAlign   Alignment
 	LineResize   ResizeMode
 	CrossResize  ResizeMode
+
+	// Grow/Shrink only matter when LineResize is ResizeStretch: they weight how
+	// this child's share of its parent's stretch/shrink space compares to its
+	// siblings' (a sibling with Grow: 2 gets twice this one's share). Zero
+	// (the Go default) means weight 1, same as CSS's flex-grow/flex-shrink
+	// defaulting to an equal share - so leaving them unset reproduces the old
+	// always-equal-split behavior exactly. There's no way to opt a child out
+	// of shrinking entirely in this version; set MinSize as a floor instead.
+	Grow   float32
+	Shrink float32
+
+	// LinePercent/CrossPercent only matter when LineResize/CrossResize is
+	// ResizePercent: the child's size on that axis becomes this fraction
+	// (0.0-1.0, e.g. 0.5 for 50%) of its parent's own content size on that
+	// axis, clamped by MinSize/MaxSize same as every other resize mode. A
+	// percent-sized child counts as fixed space for its siblings' stretch/
+	// shrink accounting - it doesn't grow, shrink, or wrap-flex itself.
+	LinePercent  float32
+	CrossPercent float32
+
 	Overflow     OverflowMode
 	PositionMode PositionMode
 	AnchorX      Alignment
@@ -130,6 +150,7 @@ const (
 	ResizeFitContent ResizeMode = "fit"
 	ResizeStretch               = "stretch"
 	ResizeFixed                 = "fixed"
+	ResizePercent               = "percent"
 )
 
 const (
@@ -268,37 +289,103 @@ func clampMax(size, max int) int {
 	return size
 }
 
-func (b *Box) stretchPass() {
-	var stretchedChildren int
-	var remainingSpace int
+// axisPtr returns a pointer to whichever of v.X/v.Y is the axis flow runs
+// along, so a single call site can read or write it without repeating the
+// Flow branch. Used throughout stretchPass, which now touches a child's line
+// size, cross size, and their MinSize/MaxSize counterparts on multiple axes
+// across three separate passes (grow, shrink, percent).
+func axisPtr(flow FlowDirection, v *Vec2i) *int {
+	if flow == FlowHorizontal {
+		return &v.X
+	}
+	return &v.Y
+}
 
-	// init remainingSpace with the direction's (H/V) size minus the padding
-	// from both sides (bot&top/left/right)
-	if b.Flow == FlowHorizontal {
-		remainingSpace = b.Size.X - (b.Padding.Left + b.Padding.Right)
-	} else {
-		remainingSpace = b.Size.Y - (b.Padding.Top + b.Padding.Bottom)
+// crossFlow is the axis perpendicular to flow - Vertical's cross is
+// Horizontal and vice versa.
+func crossFlow(flow FlowDirection) FlowDirection {
+	if flow == FlowHorizontal {
+		return FlowVertical
+	}
+	return FlowHorizontal
+}
+
+// growWeight/shrinkWeight treat an unset (zero-value) Grow/Shrink as weight 1,
+// so a child that never touches these fields keeps the old always-equal-split
+// behavior - only an explicit nonzero value opts into a custom weight.
+func growWeight(w float32) float32 {
+	if w <= 0 {
+		return 1
+	}
+	return w
+}
+
+func shrinkWeight(w float32) float32 {
+	if w <= 0 {
+		return 1
+	}
+	return w
+}
+
+// resolvedPercentSize is `pct` of `available`, clamped to [minSize, maxSize]
+// (maxSize 0 meaning unset, same convention as clampMax).
+func resolvedPercentSize(pct float32, available, minSize, maxSize int) int {
+	return clampMax(max(int(float32(available)*pct), minSize), maxSize)
+}
+
+func (b *Box) stretchPass() {
+	flowChildren := b.flowChildren()
+
+	lineFlow := b.Flow
+	crossAxis := crossFlow(b.Flow)
+
+	// content size (b's own size, minus padding) on each axis - what percent
+	// sizing is relative to, and the starting point for remainingSpace before
+	// any child is subtracted.
+	contentSize := Vec2i{
+		X: b.Size.X - (b.Padding.Left + b.Padding.Right),
+		Y: b.Size.Y - (b.Padding.Top + b.Padding.Bottom),
+	}
+	lineContentSize := *axisPtr(lineFlow, &contentSize)
+	crossContentSize := *axisPtr(crossAxis, &contentSize)
+
+	remainingSpace := lineContentSize
+
+	// stretchedX/Y are recorded in absolute axis terms because this is the
+	// only place that actually knows how LineResize/CrossResize map to X/Y
+	// for this child (it depends on b.Flow, which the child itself can't
+	// see). Reset before any of the three line-axis passes below, all of
+	// which can mark a child stretched on this axis.
+	for _, child := range flowChildren {
+		child.stretchedX = false
+		child.stretchedY = false
+	}
+	markLineStretched := func(child *Box) {
+		if lineFlow == FlowHorizontal {
+			child.stretchedX = true
+		} else {
+			child.stretchedY = true
+		}
 	}
 
-	// iterate over children to:
-	//	1 - If they are resizable in the same direction as current box:
-	//		Count how many strechedChildren there are (to split the space evenly)
-	//		Substract the gaps from the remainingSpace
-	//	2 - If not, then substract their fixed sizes and the gaps.
-	// Absolute children are skipped: they're not stretched and don't consume space.
-	flowChildren := b.flowChildren()
+	// Pass 1: resolve every percent-sized child's line size immediately (it
+	// behaves like a fixed size from here on - it doesn't grow or shrink),
+	// tally grow weight for stretch children, and subtract every non-stretch
+	// child's space from remainingSpace. Absolute children are skipped
+	// entirely: they don't consume flow space.
+	var totalGrowWeight float32
 	for _, child := range flowChildren {
-		// how many children will need space
-		if child.LineResize == ResizeStretch {
-			stretchedChildren += 1
+		switch child.LineResize {
+		case ResizeStretch:
+			totalGrowWeight += growWeight(child.Grow)
 			remainingSpace -= b.Gap
-		} else {
-			// how much space (fixed) children are taking space
-			if b.Flow == FlowHorizontal {
-				remainingSpace -= child.Size.X + b.Gap
-			} else {
-				remainingSpace -= child.Size.Y + b.Gap
-			}
+		case ResizePercent:
+			size := resolvedPercentSize(child.LinePercent, lineContentSize, *axisPtr(lineFlow, &child.MinSize), *axisPtr(lineFlow, &child.MaxSize))
+			*axisPtr(lineFlow, &child.Size) = size
+			markLineStretched(child)
+			remainingSpace -= size + b.Gap
+		default:
+			remainingSpace -= *axisPtr(lineFlow, &child.Size) + b.Gap
 		}
 	}
 
@@ -307,41 +394,83 @@ func (b *Box) stretchPass() {
 		remainingSpace += b.Gap
 	}
 
-	// get the total distributed space dividing the remaining space by stretched children
-	var distributedSpace int
-	if stretchedChildren > 0 {
-		distributedSpace = remainingSpace / stretchedChildren
+	// Pass 2: grow - distribute remainingSpace (which can be negative, same
+	// as before this weighted version: a stretch child still floors to its
+	// own MinSize when there isn't enough room) across stretch children by
+	// weight. Equal Grow (the default, weight 1) reproduces the old
+	// even-split behavior exactly.
+	if totalGrowWeight > 0 {
+		for _, child := range flowChildren {
+			if child.LineResize != ResizeStretch {
+				continue
+			}
+			share := int(float32(remainingSpace) * growWeight(child.Grow) / totalGrowWeight)
+			size := clampMax(max(share, *axisPtr(lineFlow, &child.MinSize)), *axisPtr(lineFlow, &child.MaxSize))
+			*axisPtr(lineFlow, &child.Size) = size
+			markLineStretched(child)
+		}
 	}
 
-	// 1.set the sizes of the stretched children to the distributed space on line
-	// 2.set the sizes of the stretched children to parent size on cross
-	// stretchedX/Y are recorded here, in absolute axis terms, because this is the
-	// only place that actually knows how LineResize/CrossResize map to X/Y for
-	// this child (it depends on b.Flow, which the child itself can't see).
-	for _, child := range flowChildren {
-		child.stretchedX = false
-		child.stretchedY = false
-
-		// stretch children on line, capped to their own MaxSize
-		if child.LineResize == ResizeStretch {
-			if b.Flow == FlowHorizontal {
-				child.Size.X = clampMax(max(distributedSpace, child.MinSize.X), child.MaxSize.X)
-				child.stretchedX = true
-			} else {
-				child.Size.Y = clampMax(max(distributedSpace, child.MinSize.Y), child.MaxSize.Y)
-				child.stretchedY = true
+	// Pass 3: shrink - only reached when non-stretch/non-percent content
+	// alone already exceeds the line axis (remainingSpace went negative
+	// before any grow was even considered). Weighted by shrink-factor ×
+	// current size (same idea as CSS flex-shrink: a bigger item absorbs more
+	// of the reduction than a tiny one at the same weight) and floored at
+	// MinSize. This is a single pass, not iterative: a child that hits its
+	// MinSize floor before absorbing its full share doesn't hand the
+	// remainder to the others, unlike a full CSS flex-shrink resolution.
+	//
+	// Skipped for OverflowWrap: at this point in MeasureLayout, wrapPass
+	// hasn't run yet, so every child still looks like it needs to fit on one
+	// line - which is exactly wrap's job to resolve by breaking onto more
+	// lines, not stretchPass's job to resolve by shrinking everything down.
+	// Shrinking here would fight wrap for the same overflow.
+	if remainingSpace < 0 && b.Overflow != OverflowWrap {
+		overflow := float32(-remainingSpace)
+		type shrinkCandidate struct {
+			child  *Box
+			factor float32
+		}
+		var candidates []shrinkCandidate
+		var totalShrinkFactor float32
+		for _, child := range flowChildren {
+			if child.LineResize == ResizeStretch || child.LineResize == ResizePercent {
+				continue
+			}
+			factor := shrinkWeight(child.Shrink) * float32(*axisPtr(lineFlow, &child.Size))
+			if factor <= 0 {
+				continue
+			}
+			candidates = append(candidates, shrinkCandidate{child, factor})
+			totalShrinkFactor += factor
+		}
+		if totalShrinkFactor > 0 {
+			for _, c := range candidates {
+				reduction := int(overflow * c.factor / totalShrinkFactor)
+				p := axisPtr(lineFlow, &c.child.Size)
+				*p = max(*p-reduction, *axisPtr(lineFlow, &c.child.MinSize))
+				markLineStretched(c.child)
 			}
 		}
+	}
 
-		// stretch children on cross line (parpendicular to flow), capped to their own MaxSize
-		if child.CrossResize == ResizeStretch {
-			if b.Flow == FlowHorizontal {
-				child.Size.Y = clampMax(b.Size.Y-(b.Padding.Top+b.Padding.Bottom), child.MaxSize.Y)
-				child.stretchedY = true
-			} else {
-				child.Size.X = clampMax(b.Size.X-(b.Padding.Left+b.Padding.Right), child.MaxSize.X)
-				child.stretchedX = true
-			}
+	// Cross axis: stretch fills the parent's cross content size; percent is a
+	// fraction of it. Both fully determine the child's cross size, so both
+	// mark stretchedX/Y - same as this axis already meant "my parent decided
+	// this, not me" for plain Stretch.
+	for _, child := range flowChildren {
+		switch child.CrossResize {
+		case ResizeStretch:
+			*axisPtr(crossAxis, &child.Size) = clampMax(crossContentSize, *axisPtr(crossAxis, &child.MaxSize))
+		case ResizePercent:
+			*axisPtr(crossAxis, &child.Size) = resolvedPercentSize(child.CrossPercent, crossContentSize, *axisPtr(crossAxis, &child.MinSize), *axisPtr(crossAxis, &child.MaxSize))
+		default:
+			continue
+		}
+		if crossAxis == FlowHorizontal {
+			child.stretchedX = true
+		} else {
+			child.stretchedY = true
 		}
 	}
 
@@ -787,6 +916,25 @@ func (b *Box) MeasureLayout(textEngine *ttf.TextEngine) {
 	b.measurePositionsPass()
 }
 
+// fixedNaturalBox is a plain colored box whose natural (pre-shrink) size is
+// naturalWidth, independent of its shrink floor minWidth - for a plain leaf
+// box, MinSize is normally *both* the natural size and the shrink floor
+// (there's nothing else to measure a childless box's content from), which
+// would make shrinking invisible in a demo. Giving it an invisible spacer
+// child sized naturalWidth is the only way this engine has to separate the
+// two: measureFixedSizesPass measures a natural size from children, MinSize
+// only sets the floor.
+func fixedNaturalBox(name string, color Color, naturalWidth, minWidth int, shrink float32) *Box {
+	spacer := &Box{Name: name + "-spacer", MinSize: Vec2i{X: naturalWidth, Y: 1}}
+	return &Box{
+		Name:     name,
+		Color:    color,
+		MinSize:  Vec2i{X: minWidth, Y: 44},
+		Shrink:   shrink,
+		Children: []*Box{spacer},
+	}
+}
+
 func makeUI(font *ttf.Font, happyFaceTexture *sdl.GPUTexture, happyFaceSize Vec2i) *Box {
 	// paragraph wraps to root's width and grows tall enough to fit however many
 	// lines that takes - both driven entirely by its own content, independent of
@@ -915,15 +1063,79 @@ func makeUI(font *ttf.Font, happyFaceTexture *sdl.GPUTexture, happyFaceSize Vec2
 		Children:   hItems,
 	}
 
+	// growDemo: three ResizeStretch children with Grow 1, 2, 1 split the row's
+	// free space in that ratio instead of the old always-equal split - the
+	// middle one ends up roughly twice as wide as its siblings.
+	growDemo := &Box{
+		Name:       "growDemo",
+		Color:      Color{R: 45, G: 45, B: 55, A: 255},
+		Flow:       FlowHorizontal,
+		LineAlign:  AlignStart,
+		CrossAlign: AlignStart,
+		MinSize:    Vec2i{X: 460, Y: 60},
+		MaxSize:    Vec2i{X: 460, Y: 60},
+		Padding:    Rect4i{Top: 8, Left: 8, Right: 8, Bottom: 8},
+		Gap:        8,
+		Children: []*Box{
+			{Name: "grow1", Color: Color{R: 90, G: 200, B: 120, A: 255}, MinSize: Vec2i{Y: 44}, LineResize: ResizeStretch, Grow: 1},
+			{Name: "grow2", Color: Color{R: 60, G: 170, B: 100, A: 255}, MinSize: Vec2i{Y: 44}, LineResize: ResizeStretch, Grow: 2},
+			{Name: "grow3", Color: Color{R: 90, G: 200, B: 120, A: 255}, MinSize: Vec2i{Y: 44}, LineResize: ResizeStretch, Grow: 1},
+		},
+	}
+
+	// shrinkDemo: three items with the same 200px natural width (see
+	// fixedNaturalBox) but Shrink 1, 3, 1 overflow the row's available space,
+	// so the middle one gives up roughly 3x as much width as its siblings to
+	// fit - unlike growDemo's Grow, this only has any visible effect because
+	// the row is too narrow for the children's natural sizes in the first
+	// place.
+	shrinkDemo := &Box{
+		Name:       "shrinkDemo",
+		Color:      Color{R: 45, G: 45, B: 55, A: 255},
+		Flow:       FlowHorizontal,
+		LineAlign:  AlignStart,
+		CrossAlign: AlignStart,
+		MinSize:    Vec2i{X: 460, Y: 60},
+		MaxSize:    Vec2i{X: 460, Y: 60},
+		Padding:    Rect4i{Top: 8, Left: 8, Right: 8, Bottom: 8},
+		Gap:        8,
+		Children: []*Box{
+			fixedNaturalBox("shrink1", Color{R: 220, G: 160, B: 60, A: 255}, 200, 60, 1),
+			fixedNaturalBox("shrink2", Color{R: 200, G: 120, B: 40, A: 255}, 200, 60, 3),
+			fixedNaturalBox("shrink3", Color{R: 220, G: 160, B: 60, A: 255}, 200, 60, 1),
+		},
+	}
+
+	// pctDemo: three ResizePercent children at 25%/50%/25% of the row's own
+	// content width, regardless of how much content they hold - unlike Grow/
+	// Shrink, percent doesn't compete for leftover space with siblings, it's
+	// just a fixed fraction of the parent.
+	pctDemo := &Box{
+		Name:       "pctDemo",
+		Color:      Color{R: 45, G: 45, B: 55, A: 255},
+		Flow:       FlowHorizontal,
+		LineAlign:  AlignStart,
+		CrossAlign: AlignStart,
+		MinSize:    Vec2i{X: 460, Y: 60},
+		MaxSize:    Vec2i{X: 460, Y: 60},
+		Padding:    Rect4i{Top: 8, Left: 8, Right: 8, Bottom: 8},
+		Gap:        8,
+		Children: []*Box{
+			{Name: "pct25a", Color: Color{R: 120, G: 130, B: 220, A: 255}, MinSize: Vec2i{Y: 44}, LineResize: ResizePercent, LinePercent: 0.25},
+			{Name: "pct50", Color: Color{R: 90, G: 100, B: 200, A: 255}, MinSize: Vec2i{Y: 44}, LineResize: ResizePercent, LinePercent: 0.5},
+			{Name: "pct25b", Color: Color{R: 120, G: 130, B: 220, A: 255}, MinSize: Vec2i{Y: 44}, LineResize: ResizePercent, LinePercent: 0.25},
+		},
+	}
+
 	root := &Box{
 		Name:     "root",
 		Color:    Color{R: 30, G: 30, B: 30, A: 255},
 		Flow:     FlowVertical,
-		MinSize:  Vec2i{X: 500, Y: 700},
-		MaxSize:  Vec2i{X: 500, Y: 700},
+		MinSize:  Vec2i{X: 500, Y: 920},
+		MaxSize:  Vec2i{X: 500, Y: 920},
 		Padding:  Rect4i{Top: 10, Bottom: 10, Left: 10, Right: 10},
 		Gap:      10,
-		Children: []*Box{paragraph, a, vScroll, hScroll},
+		Children: []*Box{paragraph, a, vScroll, hScroll, growDemo, shrinkDemo, pctDemo},
 	}
 	return root
 }
@@ -957,7 +1169,7 @@ func main() {
 	}
 	defer font.Close()
 
-	ctx, err := NewGPUContext("Flexbox", 500, 700)
+	ctx, err := NewGPUContext("Flexbox", 500, 920)
 	if err != nil {
 		panic(err)
 	}
