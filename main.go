@@ -90,12 +90,21 @@ type Box struct {
 	// from Color which is this box's own background fill. Overflow == OverflowWrap
 	// word-wraps the text to this box's width instead of a single line, reusing the
 	// same field that controls child-box wrapping.
-	//
-	// TODO: glyphs aren't drawn yet - see updateTextSize - only laid out. Drawing
-	// text via SDL_ttf's GPU text engine is a follow-up.
 	Text      string
 	Font      *ttf.Font
 	TextColor Color
+
+	// ttfText is this box's SDL_ttf GPU text object, created lazily during
+	// layout (see ensureTTFText, called from measureFixedSizesPass) - unlike
+	// GPUTexture, it's owned by the box: SDL_ttf creates it for us, so Destroy
+	// releases it. Both layout sizing (updateTextSize) and drawing (gpu.go's
+	// prepareTextDraws) read from this same object, rather than the standalone
+	// Font.StringSize/StringSizeWrapped functions - see ensureTTFText's doc.
+	// textSeqs is transient, rebuilt every frame - the GPU vertex/index
+	// buffers currently uploaded for this box's glyphs (see gpu.go's
+	// textDrawSequence).
+	ttfText  *ttf.Text
+	textSeqs []textDrawSequence
 
 	// set by the parent's stretchPass in absolute X/Y terms whenever it stretches
 	// this box on that axis (LineResize/CrossResize are ambiguous on their own -
@@ -180,11 +189,11 @@ func (b *Box) flowChildren() []*Box {
 	return flow
 }
 
-func (b *Box) measureFixedSizesPass() {
+func (b *Box) measureFixedSizesPass(textEngine *ttf.TextEngine) {
 	var measure Vec2i
 
 	for _, child := range b.Children {
-		child.measureFixedSizesPass()
+		child.measureFixedSizesPass(textEngine)
 	}
 
 	// curret box fixed size is equal to the children fixed sizes plus the
@@ -210,10 +219,16 @@ func (b *Box) measureFixedSizesPass() {
 	// end up word-wrapped: wrapPass corrects it once the box's final width (and
 	// therefore its wrap width) is known.
 	if b.Text != "" && b.Font != nil {
-		w, h, err := b.Font.StringSize(b.Text)
-		if err == nil {
-			measure.X = max(measure.X, int(w))
-			measure.Y = max(measure.Y, int(h))
+		b.ensureTTFText(textEngine)
+		if b.ttfText != nil {
+			if err := b.ttfText.SetWrapWidth(0); err != nil {
+				fmt.Println("failed to reset wrap width for", b.Name, err)
+			}
+			w, h, err := b.ttfText.Size()
+			if err == nil {
+				measure.X = max(measure.X, int(w))
+				measure.Y = max(measure.Y, int(h))
+			}
 		}
 	} else if b.GPUTexture != nil {
 		// unlike text, an image's size is already known the moment its GPUTexture is
@@ -403,22 +418,60 @@ func lineCrossSize(line []*Box, flow FlowDirection) int {
 	return size
 }
 
+// textWrapWidth is the pixel width text should wrap to, 0 meaning
+// single-line/unwrapped (per TTF's convention). Shared between layout sizing
+// (updateTextSize, below) and visual wrapping (gpu.go's prepareTextDraws) so
+// the two can never disagree about how wide a line of text is allowed to be.
+func (b *Box) textWrapWidth() int {
+	if b.Overflow != OverflowWrap {
+		return 0
+	}
+	return max(1, b.Size.X-(b.Padding.Left+b.Padding.Right))
+}
+
+// ensureTTFText lazily creates this box's GPU text object and keeps its
+// string in sync. Sizing (updateTextSize, below) and drawing (gpu.go's
+// prepareTextDraws) both read from this same object via Size()/GPUDrawData()
+// instead of the standalone Font.StringSize/StringSizeWrapped functions,
+// which turned out to silently return (0,0) against this project's installed
+// libSDL3_ttf.so after the go-sdl3 upgrade - rather than chase why, this
+// keeps a single, already-working source of truth for text metrics.
+func (b *Box) ensureTTFText(engine *ttf.TextEngine) {
+	if b.Text == "" || b.Font == nil || engine == nil {
+		return
+	}
+	if b.ttfText == nil {
+		t, err := engine.CreateText(b.Font, b.Text)
+		if err != nil {
+			fmt.Println("failed to create gpu text for", b.Name, err)
+			return
+		}
+		b.ttfText = t
+	} else {
+		b.ttfText.SetString(b.Text)
+	}
+}
+
 // updateTextSize corrects ContentSize (and, for a wrapped non-stretched box,
 // Size) from the real word-wrapped text metrics, once this box's final width
 // is known - measureFixedSizesPass could only estimate with a single-line
 // guess before wrapping was decided. This reapplies every call (not cached)
 // since it's cheap: it only measures, it doesn't rasterize anything - drawing
-// the glyphs themselves is a separate concern (see gpu.go's TODO).
+// the glyphs themselves is a separate concern (see gpu.go's prepareTextDraws).
 func (b *Box) updateTextSize() {
-	wrapWidth := 0 // 0 means single-line/unwrapped, per TTF's convention
-	if b.Overflow == OverflowWrap {
-		wrapWidth = max(1, b.Size.X-(b.Padding.Left+b.Padding.Right))
-	}
+	wrapWidth := b.textWrapWidth()
 	if wrapWidth == 0 {
 		return
 	}
 
-	w, h, err := b.Font.StringSizeWrapped(b.Text, int32(wrapWidth))
+	if b.ttfText == nil {
+		return
+	}
+	if err := b.ttfText.SetWrapWidth(int32(wrapWidth)); err != nil {
+		fmt.Println("failed to set wrap width for", b.Name, err)
+		return
+	}
+	w, h, err := b.ttfText.Size()
 	if err != nil {
 		fmt.Println("failed to measure wrapped text for", b.Name, err)
 		return
@@ -687,10 +740,15 @@ func (b *Box) measurePositionsPass() {
 // aren't touched here: they're shared resources owned by whoever loaded them,
 // not by the boxes that reference them - same for a plain image box's
 // GPUTexture, which the box only references, not owns (see the GPUTexture
-// field doc). No box owns a GPU resource itself yet - that starts once text
-// draws its own glyphs via the GPU text engine (see gpu.go's TODO) - so this
-// only recurses for now.
+// field doc). A text box's ttfText is different: SDL_ttf creates it for us,
+// so the box owns it and must release it. textSeqs isn't touched here - it's
+// rebuilt and released every frame (see gpu.go's prepareTextDraws), not tied
+// to the box's own lifetime.
 func (b *Box) Destroy() {
+	if b.ttfText != nil {
+		b.ttfText.Destroy()
+		b.ttfText = nil
+	}
 	for _, child := range b.Children {
 		child.Destroy()
 	}
@@ -722,8 +780,8 @@ func (b *Box) FindScrollableAt(pt Vec2i) *Box {
 	return nil
 }
 
-func (b *Box) MeasureLayout() {
-	b.measureFixedSizesPass()
+func (b *Box) MeasureLayout(textEngine *ttf.TextEngine) {
+	b.measureFixedSizesPass(textEngine)
 	b.stretchPass()
 	b.wrapPass()
 	b.measurePositionsPass()
@@ -859,7 +917,7 @@ func main() {
 
 	ui := makeUI(font, happyFace, happyFaceSize)
 	defer ui.Destroy()
-	ui.MeasureLayout()
+	ui.MeasureLayout(ctx.TextEngine)
 	// ui.Debug(0)
 
 	sdl.RunLoop(func() error {
@@ -875,7 +933,7 @@ func main() {
 				ui.MinSize.Y = int(event.WindowEvent().Data2)
 				ui.MaxSize.X = int(event.WindowEvent().Data1)
 				ui.MaxSize.Y = int(event.WindowEvent().Data2)
-				ui.MeasureLayout()
+				ui.MeasureLayout(ctx.TextEngine)
 				//fmt.Println("================================")
 				//ui.Debug(0)
 			}
@@ -896,7 +954,7 @@ func main() {
 
 					target.ScrollOffset.X -= int(dx * scrollSpeed)
 					target.ScrollOffset.Y -= int(dy * scrollSpeed)
-					ui.MeasureLayout()
+					ui.MeasureLayout(ctx.TextEngine)
 				}
 			}
 		}
@@ -914,6 +972,11 @@ func main() {
 			if err != nil {
 				return err
 			}
+			screen := Vec2i{X: int(screenW), Y: int(screenH)}
+
+			// text vertex/index data is uploaded via a copy pass, which can't
+			// run inside a render pass - must happen first.
+			textResources := ui.PrepareTextDraws(ctx, cmdbuf)
 
 			pass := cmdbuf.BeginRenderPass([]sdl.GPUColorTargetInfo{{
 				Texture:    swap.Texture,
@@ -922,9 +985,17 @@ func main() {
 				StoreOp:    sdl.GPU_STOREOP_STORE,
 			}}, nil)
 
-			ui.Render(ctx, cmdbuf, pass, Vec2i{X: int(screenW), Y: int(screenH)}, nil)
+			ui.Render(ctx, cmdbuf, pass, screen, nil)
 
 			pass.End()
+
+			if err := cmdbuf.Submit(); err != nil {
+				return err
+			}
+			for _, res := range textResources {
+				res.Release(ctx.Device)
+			}
+			return nil
 		}
 
 		return cmdbuf.Submit()
