@@ -65,9 +65,18 @@ type Box struct {
 	ScrollOffset Vec2i
 	Padding      Rect4i
 	LineAlign    Alignment
-	CrossAlign   Alignment
-	LineResize   ResizeMode
-	CrossResize  ResizeMode
+	// Margin is per-child space *outside* this box - the opposite of Padding
+	// (inside, between the box edge and its children). It adds to the
+	// footprint this box occupies from its parent's flow layout (siblings and
+	// the parent's own content size see Size+Margin, not just Size), and
+	// offsets this box's final Position inward from wherever it would
+	// otherwise sit. Only meaningful for a PositionFlow child - an absolute
+	// child already has Offset for exactly this purpose, so Margin is not
+	// applied there.
+	Margin      Rect4i
+	CrossAlign  Alignment
+	LineResize  ResizeMode
+	CrossResize ResizeMode
 
 	// AlignSelf overrides the parent's CrossAlign for this child alone, same as
 	// CSS's align-self overriding align-items - "" (the zero value) means no
@@ -242,14 +251,16 @@ func (b *Box) measureFixedSizesPass(textEngine *ttf.TextEngine) {
 	flowChildren := b.flowChildren()
 	for _, child := range flowChildren {
 		if b.Flow == FlowHorizontal {
-			measure.X += child.Size.X + b.Gap
-			if child.Size.Y > measure.Y {
-				measure.Y = child.Size.Y
+			measure.X += child.Size.X + child.Margin.Left + child.Margin.Right + b.Gap
+			crossExtent := child.Size.Y + child.Margin.Top + child.Margin.Bottom
+			if crossExtent > measure.Y {
+				measure.Y = crossExtent
 			}
 		} else {
-			measure.Y += child.Size.Y + b.Gap
-			if child.Size.X > measure.X {
-				measure.X = child.Size.X
+			measure.Y += child.Size.Y + child.Margin.Top + child.Margin.Bottom + b.Gap
+			crossExtent := child.Size.X + child.Margin.Left + child.Margin.Right
+			if crossExtent > measure.X {
+				measure.X = crossExtent
 			}
 		}
 	}
@@ -329,6 +340,29 @@ func crossFlow(flow FlowDirection) FlowDirection {
 	return FlowHorizontal
 }
 
+// marginNear/marginFar/marginSum read a child's Margin projected onto
+// whichever axis flow runs along - near being the side closer to the box's
+// own start (Left for Horizontal, Top for Vertical), far the opposite side.
+// Margin sits outside the box (unlike Padding, inside it), so these are added
+// as extra space around a child rather than folded into its own Size.
+func marginNear(flow FlowDirection, m Rect4i) int {
+	if flow == FlowHorizontal {
+		return m.Left
+	}
+	return m.Top
+}
+
+func marginFar(flow FlowDirection, m Rect4i) int {
+	if flow == FlowHorizontal {
+		return m.Right
+	}
+	return m.Bottom
+}
+
+func marginSum(flow FlowDirection, m Rect4i) int {
+	return marginNear(flow, m) + marginFar(flow, m)
+}
+
 // growWeight/shrinkWeight treat an unset (zero-value) Grow/Shrink as weight 1,
 // so a child that never touches these fields keeps the old always-equal-split
 // behavior - only an explicit nonzero value opts into a custom weight.
@@ -397,14 +431,14 @@ func (b *Box) stretchPass() {
 		switch child.LineResize {
 		case ResizeStretch:
 			totalGrowWeight += growWeight(child.Grow)
-			remainingSpace -= b.Gap
+			remainingSpace -= b.Gap + marginSum(lineFlow, child.Margin)
 		case ResizePercent:
 			size := resolvedPercentSize(child.LinePercent, lineContentSize, *axisPtr(lineFlow, &child.MinSize), *axisPtr(lineFlow, &child.MaxSize))
 			*axisPtr(lineFlow, &child.Size) = size
 			markLineStretched(child)
-			remainingSpace -= size + b.Gap
+			remainingSpace -= size + b.Gap + marginSum(lineFlow, child.Margin)
 		default:
-			remainingSpace -= *axisPtr(lineFlow, &child.Size) + b.Gap
+			remainingSpace -= *axisPtr(lineFlow, &child.Size) + b.Gap + marginSum(lineFlow, child.Margin)
 		}
 	}
 
@@ -480,7 +514,7 @@ func (b *Box) stretchPass() {
 	for _, child := range flowChildren {
 		switch child.CrossResize {
 		case ResizeStretch:
-			*axisPtr(crossAxis, &child.Size) = clampMax(crossContentSize, *axisPtr(crossAxis, &child.MaxSize))
+			*axisPtr(crossAxis, &child.Size) = clampMax(crossContentSize-marginSum(crossAxis, child.Margin), *axisPtr(crossAxis, &child.MaxSize))
 		case ResizePercent:
 			*axisPtr(crossAxis, &child.Size) = resolvedPercentSize(child.CrossPercent, crossContentSize, *axisPtr(crossAxis, &child.MinSize), *axisPtr(crossAxis, &child.MaxSize))
 		default:
@@ -513,6 +547,7 @@ func wrapLines(children []*Box, flow FlowDirection, availableLine, gap int) [][]
 		if flow != FlowHorizontal {
 			lineSize = child.Size.Y
 		}
+		lineSize += marginSum(flow, child.Margin)
 
 		needed := lineSize
 		if len(current) > 0 {
@@ -545,6 +580,7 @@ func lineLineSize(line []*Box, flow FlowDirection, gap int) int {
 		if flow != FlowHorizontal {
 			lineSize = child.Size.Y
 		}
+		lineSize += marginSum(flow, child.Margin)
 		if i > 0 {
 			size += gap
 		}
@@ -553,14 +589,17 @@ func lineLineSize(line []*Box, flow FlowDirection, gap int) int {
 	return size
 }
 
-// lineCrossSize is the largest cross-axis size among a line's children.
+// lineCrossSize is the largest cross-axis size (own size plus margin) among a
+// line's children.
 func lineCrossSize(line []*Box, flow FlowDirection) int {
+	crossAxis := crossFlow(flow)
 	var size int
 	for _, child := range line {
 		crossSize := child.Size.Y
 		if flow != FlowHorizontal {
 			crossSize = child.Size.X
 		}
+		crossSize += marginSum(crossAxis, child.Margin)
 		size = max(size, crossSize)
 	}
 	return size
@@ -784,6 +823,7 @@ func (b *Box) measureWrapPositionsPass() {
 	}
 
 	lines := wrapLines(flowChildren, b.Flow, availableLine, b.Gap)
+	crossAxis := crossFlow(b.Flow)
 
 	var totalCross int
 	for i, line := range lines {
@@ -818,22 +858,21 @@ func (b *Box) measureWrapPositionsPass() {
 			// child's own cross offset *within this line* - AlignStart (the
 			// default) always resolves to 0 here regardless of lineCross/the
 			// child's own cross size, so this is a no-op for every existing
-			// wrap box, which all leave CrossAlign unset.
-			var childCrossOffset int
-			if b.Flow == FlowHorizontal {
-				childCrossOffset = axisAlignOffset(effectiveCrossAlign(b, child), lineCross, child.Size.Y, 0, 0)
-			} else {
-				childCrossOffset = axisAlignOffset(effectiveCrossAlign(b, child), lineCross, child.Size.X, 0, 0)
-			}
+			// wrap box, which all leave CrossAlign unset. Same margin-box
+			// treatment as measurePositionsPass: the alignment subject is the
+			// child's size plus its own margin, then marginNear nudges the
+			// box forward from wherever that margin box landed.
+			childCrossMarginBox := *axisPtr(crossAxis, &child.Size) + marginSum(crossAxis, child.Margin)
+			childCrossOffset := axisAlignOffset(effectiveCrossAlign(b, child), lineCross, childCrossMarginBox, 0, 0) + marginNear(crossAxis, child.Margin)
 
 			if b.Flow == FlowHorizontal {
-				child.Position.X = b.Position.X + lineOffset + siblingOffset
+				child.Position.X = b.Position.X + lineOffset + siblingOffset + child.Margin.Left
 				child.Position.Y = b.Position.Y + crossOffset + childCrossOffset
-				siblingOffset += child.Size.X + betweenGap
+				siblingOffset += child.Size.X + child.Margin.Left + child.Margin.Right + betweenGap
 			} else {
-				child.Position.Y = b.Position.Y + lineOffset + siblingOffset
+				child.Position.Y = b.Position.Y + lineOffset + siblingOffset + child.Margin.Top
 				child.Position.X = b.Position.X + crossOffset + childCrossOffset
-				siblingOffset += child.Size.Y + betweenGap
+				siblingOffset += child.Size.Y + child.Margin.Top + child.Margin.Bottom + betweenGap
 			}
 
 			child.measurePositionsPass()
@@ -895,11 +934,12 @@ func (b *Box) measurePositionsPass() {
 	// also means a mismatched-cross-size sibling centers/end-aligns against
 	// b's real height/width, not against the tallest/widest sibling.
 	flowChildren := b.flowChildren()
+	crossAxis := crossFlow(b.Flow)
 	for _, child := range flowChildren {
 		if b.Flow == FlowHorizontal {
-			lineChildrenSize += child.Size.X + b.Gap
+			lineChildrenSize += child.Size.X + child.Margin.Left + child.Margin.Right + b.Gap
 		} else {
-			lineChildrenSize += child.Size.Y + b.Gap
+			lineChildrenSize += child.Size.Y + child.Margin.Top + child.Margin.Bottom + b.Gap
 		}
 	}
 
@@ -920,22 +960,26 @@ func (b *Box) measurePositionsPass() {
 		// child's own cross offset, independent of its siblings - AlignStart
 		// (the default) always resolves to padNear here regardless of b.Size/
 		// the child's own cross size, so this is a no-op for every existing
-		// box, which all leave CrossAlign/AlignSelf unset.
+		// box, which all leave CrossAlign/AlignSelf unset. The alignment
+		// subject is the child's *margin box* (own size plus its near/far
+		// margin), matching CSS align-items - marginNear then nudges the
+		// child's own box forward from wherever that margin box landed.
 		var crossOffset int
+		childCrossMarginBox := *axisPtr(crossAxis, &child.Size) + marginSum(crossAxis, child.Margin)
 		if b.Flow == FlowHorizontal {
-			crossOffset = axisAlignOffset(effectiveCrossAlign(b, child), b.Size.Y, child.Size.Y, b.Padding.Top, b.Padding.Bottom)
+			crossOffset = axisAlignOffset(effectiveCrossAlign(b, child), b.Size.Y, childCrossMarginBox, b.Padding.Top, b.Padding.Bottom) + marginNear(crossAxis, child.Margin)
 		} else {
-			crossOffset = axisAlignOffset(effectiveCrossAlign(b, child), b.Size.X, child.Size.X, b.Padding.Left, b.Padding.Right)
+			crossOffset = axisAlignOffset(effectiveCrossAlign(b, child), b.Size.X, childCrossMarginBox, b.Padding.Left, b.Padding.Right) + marginNear(crossAxis, child.Margin)
 		}
 
 		if b.Flow == FlowHorizontal {
-			child.Position.X = b.Position.X + lineOffset + siblingOffset - b.ScrollOffset.X
+			child.Position.X = b.Position.X + lineOffset + siblingOffset + child.Margin.Left - b.ScrollOffset.X
 			child.Position.Y = b.Position.Y + crossOffset - b.ScrollOffset.Y
-			siblingOffset += child.Size.X + betweenGap
+			siblingOffset += child.Size.X + child.Margin.Left + child.Margin.Right + betweenGap
 		} else {
-			child.Position.Y = b.Position.Y + lineOffset + siblingOffset - b.ScrollOffset.Y
+			child.Position.Y = b.Position.Y + lineOffset + siblingOffset + child.Margin.Top - b.ScrollOffset.Y
 			child.Position.X = b.Position.X + crossOffset - b.ScrollOffset.X
-			siblingOffset += child.Size.Y + betweenGap
+			siblingOffset += child.Size.Y + child.Margin.Top + child.Margin.Bottom + betweenGap
 		}
 
 		// Tranverse children, applying the position transformation downwards
@@ -1250,6 +1294,32 @@ func makeUI(font *ttf.Font, happyFaceTexture *sdl.GPUTexture, happyFaceSize Vec2
 		},
 	}
 
+	// marginDemo: three fixed boxes with different per-side Margin, inside a
+	// row with Gap 8 and CrossAlign: AlignCenter - unlike Gap (uniform,
+	// parent-controlled spacing between every child), each child's margin is
+	// its own space, so the visible gap between margin1 and margin2 is
+	// Gap + margin1's right margin + margin2's left margin (8+6+6=20), not
+	// just Gap. And CrossAlign centers each child's *margin box* (its own
+	// height plus its own top/bottom margin), so margin2's much larger
+	// bottom margin pushes its visible box upward relative to its siblings
+	// even though all three center under the same rule.
+	marginDemo := &Box{
+		Name:       "marginDemo",
+		Color:      Color{R: 45, G: 45, B: 55, A: 255},
+		Flow:       FlowHorizontal,
+		LineAlign:  AlignStart,
+		CrossAlign: AlignCenter,
+		MinSize:    Vec2i{X: 460, Y: 80},
+		MaxSize:    Vec2i{X: 460, Y: 80},
+		Padding:    Rect4i{Top: 8, Left: 8, Right: 8, Bottom: 8},
+		Gap:        8,
+		Children: []*Box{
+			{Name: "margin1", Color: Color{R: 220, G: 120, B: 160, A: 255}, MinSize: Vec2i{X: 80, Y: 30}, Margin: Rect4i{Left: 20, Right: 6}},
+			{Name: "margin2", Color: Color{R: 180, G: 90, B: 140, A: 255}, MinSize: Vec2i{X: 80, Y: 30}, Margin: Rect4i{Top: 4, Bottom: 24, Left: 6, Right: 6}},
+			{Name: "margin3", Color: Color{R: 220, G: 120, B: 160, A: 255}, MinSize: Vec2i{X: 80, Y: 30}, Margin: Rect4i{Top: 10, Bottom: 10, Right: 20}},
+		},
+	}
+
 	// justifyDemo stacks three rows of four identical-sized blocks, one per
 	// space-* LineAlign mode, so the different distribution patterns (and Gap
 	// acting as a spacing floor under all three) are directly comparable.
@@ -1274,11 +1344,11 @@ func makeUI(font *ttf.Font, happyFaceTexture *sdl.GPUTexture, happyFaceSize Vec2
 		Name:     "root",
 		Color:    Color{R: 30, G: 30, B: 30, A: 255},
 		Flow:     FlowVertical,
-		MinSize:  Vec2i{X: 500, Y: 1192},
-		MaxSize:  Vec2i{X: 500, Y: 1192},
+		MinSize:  Vec2i{X: 500, Y: 1282},
+		MaxSize:  Vec2i{X: 500, Y: 1282},
 		Padding:  Rect4i{Top: 10, Bottom: 10, Left: 10, Right: 10},
 		Gap:      10,
-		Children: []*Box{paragraph, a, vScroll, hScroll, growDemo, shrinkDemo, pctDemo, alignSelfDemo, justifyDemo},
+		Children: []*Box{paragraph, a, vScroll, hScroll, growDemo, shrinkDemo, pctDemo, alignSelfDemo, justifyDemo, marginDemo},
 	}
 	return root
 }
@@ -1312,7 +1382,7 @@ func main() {
 	}
 	defer font.Close()
 
-	ctx, err := NewGPUContext("Flexbox", 500, 1192)
+	ctx, err := NewGPUContext("Flexbox", 500, 1282)
 	if err != nil {
 		panic(err)
 	}
