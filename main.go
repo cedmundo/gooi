@@ -123,6 +123,15 @@ type Box struct {
 	// on a cell; ZIndex already works for free, since paint order doesn't
 	// care how a box's children were laid out.
 	//
+	// The table box itself still has a normal LineResize/CrossResize as far
+	// as its own parent is concerned (that's a different thing from a
+	// cell's, which is ignored) - if that stretches the table past its
+	// natural column/row-track sum, distributeTableStretch grows the tracks
+	// to fill the leftover space, in proportion to each track's own natural
+	// size (matching a plain HTML <table>, not CSS Grid's fr-unit weights -
+	// there's no way to give one column/row extra share beyond that ratio).
+	// Tracks never shrink below their natural size, only grow.
+	//
 	// Track sizing is single-pass, driven by each cell's natural
 	// (pre-table) size measured bottom-up before column widths exist -
 	// fine for label/number/icon-style cells, but a cell that needs its
@@ -522,11 +531,16 @@ func resolvedPercentSize(pct float32, available, minSize, maxSize int) int {
 
 func (b *Box) stretchPass() {
 	if b.Columns > 0 {
-		// a table cell's Size is already final (assigned in
-		// measureFixedSizesPass, from its column/row track) - there's no
-		// single-axis grow/shrink/percent/cross-stretch to do for a table,
-		// just recurse into each child's own subtree, same as the
-		// unconditional recursion below for every other box.
+		// a table cell's natural size was assigned in measureFixedSizesPass,
+		// from its column/row track - but b.Size itself may have just been
+		// grown by *this* call's caller (the table's own parent, via the
+		// table's LineResize/CrossResize, same as any other child) beyond
+		// that natural track sum. distributeTableStretch grows cells to fill
+		// that leftover space; there's still no single-axis grow/shrink/
+		// percent/cross-stretch to do for a table otherwise, so just recurse
+		// into each child's own subtree after, same as the unconditional
+		// recursion below for every other box.
+		b.distributeTableStretch()
 		for _, child := range b.Children {
 			child.stretchPass()
 		}
@@ -770,6 +784,76 @@ func tableTracks(cells []*Box, columns int) (colWidths, rowHeights []int) {
 		rowHeights[row] = max(rowHeights[row], cell.Size.Y+marginSum(FlowVertical, cell.Margin))
 	}
 	return colWidths, rowHeights
+}
+
+// distributeTableStretch grows a table's cells to fill any extra space its
+// own Size picked up from its parent's stretch (LineResize/CrossResize on
+// the table box itself, same as any other child) beyond the natural
+// column/row-track sum tableTracks would otherwise produce - without this, a
+// table stretched wider/taller than its content would just leave dead space
+// past the last column/row. Extra space on each axis is split across that
+// axis's tracks in proportion to their natural size (a wider column absorbs
+// more of the extra than a narrow one), matching a plain HTML <table>'s
+// default auto-layout, not CSS Grid's fr-unit system - there's no way to
+// give one column/row a bigger share than its natural size already implies.
+// Only grows tracks (extra <= 0, i.e. the table ended up smaller than its
+// natural content, is left alone - same as this engine's tables not
+// supporting shrink at all, see the Columns field doc).
+func (b *Box) distributeTableStretch() {
+	cells := b.flowChildren()
+	if len(cells) == 0 {
+		return
+	}
+
+	colWidths, rowHeights := tableTracks(cells, b.Columns)
+
+	// colSum/rowSum (gap-free) is the ratio *denominator* below - it has to
+	// match what the numerator (a single track's own width/height) is a
+	// fraction of. naturalX/Y (gap-inclusive) is a different number, only
+	// used to figure out how much extra space there even is; using it as the
+	// ratio denominator too was an earlier bug here - since gaps are a fixed
+	// cost unrelated to any one column/row's own size, colSum/rowSum
+	// (summing to strictly less than naturalX/Y whenever there's more than
+	// one track) was the right fraction of extraX/Y to have handed out, and
+	// using naturalX/Y instead systematically under-distributed by however
+	// much of the box's content size was gaps rather than track content.
+	var colSum, rowSum int
+	for _, w := range colWidths {
+		colSum += w
+	}
+	for _, h := range rowHeights {
+		rowSum += h
+	}
+
+	naturalX := colSum
+	if len(colWidths) > 1 {
+		naturalX += (len(colWidths) - 1) * b.Gap
+	}
+	naturalY := rowSum
+	if len(rowHeights) > 1 {
+		naturalY += (len(rowHeights) - 1) * b.Gap
+	}
+
+	extraX := b.Size.X - (b.Padding.Left + b.Padding.Right) - naturalX
+	extraY := b.Size.Y - (b.Padding.Top + b.Padding.Bottom) - naturalY
+
+	if extraX > 0 && colSum > 0 {
+		for i, w := range colWidths {
+			colWidths[i] = w + int(float32(extraX)*float32(w)/float32(colSum))
+		}
+	}
+	if extraY > 0 && rowSum > 0 {
+		for i, h := range rowHeights {
+			rowHeights[i] = h + int(float32(extraY)*float32(h)/float32(rowSum))
+		}
+	}
+
+	for i, cell := range cells {
+		col := i % b.Columns
+		row := i / b.Columns
+		cell.Size.X = colWidths[col] - marginSum(FlowHorizontal, cell.Margin)
+		cell.Size.Y = rowHeights[row] - marginSum(FlowVertical, cell.Margin)
+	}
 }
 
 // textWrapWidth is the pixel width text should wrap to, 0 meaning
@@ -1600,9 +1684,12 @@ func makeUI(font, bigFont *ttf.Font, happyFaceTexture *sdl.GPUTexture, happyFace
 	// (40/90/60) and row (30/50/30), so each column/row's independent auto-
 	// sizing is directly visible - unlike the icon grid's wrap-based layout,
 	// columns here actually line up across rows even though the cells
-	// aren't uniform. Left without a MinSize/MaxSize override, unlike most
-	// other demos which pin a fixed 460px width, so the table also
-	// demonstrates auto-sizing to its own natural content.
+	// aren't uniform. CrossResize: ResizeStretch (like paragraph/a above)
+	// stretches the table itself to root's full content width, which is far
+	// more than the columns' natural 40+90+60 sum - demonstrating
+	// distributeTableStretch: the extra width is split across the three
+	// columns in proportion to their natural size, so the 40/90/60 ratio is
+	// preserved just scaled up, not an even 3-way split.
 	tableColWidths := []int{40, 90, 60}
 	tableRowHeights := []int{30, 50, 30}
 	tableCells := make([]*Box, 0, 9)
@@ -1617,12 +1704,13 @@ func makeUI(font, bigFont *ttf.Font, happyFaceTexture *sdl.GPUTexture, happyFace
 		}
 	}
 	tableDemo := &Box{
-		Name:     "tableDemo",
-		Color:    Color{R: 45, G: 45, B: 55, A: 255},
-		Columns:  3,
-		Gap:      6,
-		Padding:  Rect4i{Top: 8, Left: 8, Right: 8, Bottom: 8},
-		Children: tableCells,
+		Name:        "tableDemo",
+		Color:       Color{R: 45, G: 45, B: 55, A: 255},
+		Columns:     3,
+		Gap:         6,
+		Padding:     Rect4i{Top: 8, Left: 8, Right: 8, Bottom: 8},
+		CrossResize: ResizeStretch,
+		Children:    tableCells,
 	}
 
 	justifyDemo := &Box{
