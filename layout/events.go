@@ -15,6 +15,7 @@ const (
 	EventPressUp
 	EventClick
 	EventChange
+	EventContextMenu
 	EventCustom
 )
 
@@ -139,6 +140,22 @@ func (q *EventQueue) HandlePointerUp(pt Vec2i) {
 		if stillHit[b] {
 			q.pending = append(q.pending, PointerEvent{Kind: EventClick, Target: b, Point: pt, Path: path, Queue: q})
 		}
+	}
+}
+
+// HandleContextMenu re-hit-tests root at pt and enqueues EventContextMenu
+// for every box on the path - same whole-path bubbling as
+// HandlePointerDown, but push-only and fully independent of pressedPath (a
+// right-button press/release never needs to match up against a
+// left-button drag the way HandlePointerDown/Up's own state does). Apps
+// that don't care about context menus never call this; apps that do call
+// it *in addition to* HandlePointerDown for the same point, only when the
+// triggering button is the one they want to open a menu (typically
+// BUTTON_RIGHT) - see components.ContextMenu.
+func (q *EventQueue) HandleContextMenu(pt Vec2i) {
+	path := q.root.HitTest(pt)
+	for _, b := range path {
+		q.pending = append(q.pending, PointerEvent{Kind: EventContextMenu, Target: b, Point: pt, Path: path, Queue: q})
 	}
 }
 

@@ -14,11 +14,12 @@ Package layout:
 - `components/` - concrete widgets built on layout: Style (shared theme
   value), Fonts/Icons (resource caches), Label, Button, IconLabel,
   IconButton, Checkbox, RadioGroup/RadioButton, Overlay (relative overlay
-  primitive - see below).
+  primitive), Select, ContextMenu (both built on Overlay - see below).
 - `cmd/example-layout` - raw layout engine demo (no components).
 - `cmd/component-label-example`, `cmd/component-button-example`,
   `cmd/component-icon-example`, `cmd/component-checkbox-example`,
-  `cmd/component-overlay-example` - one demo binary per component (or
+  `cmd/component-overlay-example`, `cmd/component-select-example`,
+  `cmd/component-contextmenu-example` - one demo binary per component (or
   closely-related group of components).
 - `resources/` - fonts/images. `layout/shaders/` - HLSL source + compiled
   SPIR-V (rebuild via `make shaders`, needs `shadercross`/`spirv-opt`).
@@ -161,18 +162,90 @@ close via outside click) verified working in
 `cmd/component-overlay-example`'s headless-X screenshots, not just the
 static render - and re-verified after the Panel->Overlay rename.
 
-Deliberately out of scope this pass: `Tooltip`/`DropdownMenu`/
-`ContextMenu` convenience components (thin `Overlay` + trigger wrappers) -
-natural follow-ups now that `Overlay` itself is proven.
+Deliberately out of scope that pass: `Select`/`ContextMenu` themselves -
+built the next pass, below.
+
+### Select and ContextMenu (2026-08-19): first two widgets built on Overlay
+
+The engine had zero concept of *which* mouse button was pressed -
+`HandlePointerDown(pt)` takes only a position, and every existing demo fed
+every `EVENT_MOUSE_BUTTON_DOWN` (left or right) into it unconditionally.
+Right-click-to-open needed a real (small) decision: added `EventContextMenu`
+(new `EventKind`) plus `EventQueue.HandleContextMenu(pt)`
+(`layout/events.go`) - an **additive** method, not a signature change to
+`HandlePointerDown`/`Up`, so the pre-existing demos needed zero changes.
+Apps that want a context menu call `HandleContextMenu(pt)` *in addition to*
+the unconditional `HandlePointerDown(pt)` call, only when
+`event.MouseButtonEvent().Button == sdl.BUTTON_RIGHT` (had to convert:
+`.Button` is `uint8`, `sdl.BUTTON_RIGHT` is `sdl.MouseButtonFlags` - they
+don't compare directly, `sdl.MouseButtonFlags(button.Button) ==
+sdl.BUTTON_RIGHT`).
+
+`components/select.go` / `components/contextmenu.go`: both are Overlay +
+a vertical list of `Button`-styled rows, but differ in one important way
+that a design-review pass caught before it shipped as a latent bug -
+**whether `OverlayState.CloseOnOutsideClick` needs its trigger box passed
+as `ignore`**:
+- `Select` opens via its trigger's own `EventClick` - the *same*
+  `EventPressDown`-adjacent pipeline `CloseOnOutsideClick` listens to on
+  root - so it **must** exclude the trigger (`CloseOnOutsideClick(trigger)`)
+  or a click meant to toggle it closed races the outside-click handler and
+  re-opens instead (same hazard as the original `component-overlay-example`
+  dropdown).
+- `ContextMenu` opens via `EventContextMenu`, a *different* `EventKind`
+  entirely - no exclusion needed (`CloseOnOutsideClick()`, no args); an
+  ordinary left-click anywhere, including back on the anchor region,
+  correctly dismisses it. One accepted wrinkle: right-clicking an
+  already-open menu's own anchor again closes-then-reopens in the same
+  frame rather than being a true no-op - net visible state is identical
+  (still open, repositioned), left uncommented-around rather than
+  special-cased.
+
+`SelectState` (`Value string` + unexported `trigger`/`overlay`/`options`/
+`root`/`queue`/`textEngine`) stores its own `root`/`queue`/`textEngine`
+rather than reaching into `OverlayState`'s same-package-but-conceptually-
+private fields - deliberate, matches this codebase's preference for small
+self-contained state structs over composing through another type's
+internals. `Select` is the first component that needs a `root` param at
+all (Button/Checkbox/RadioGroup never did) - because it secretly composes
+Overlay, which always attaches under `root`, not under Select's own layout
+parent.
+
+Both demos hit the **exact same self-reference footgun** already fixed
+once this session (`cmd/component-overlay-example`'s `trigger` var): a
+box's own `onClick` closure needs to reference the box being constructed by
+that very call, which doesn't work with `:=` (the new name isn't in scope
+until the statement completes). Fixed the same way -
+`var trigger *layout.Box` (and here, also `var state
+*components.SelectState`, `var err error`) declared first, then plain `=`
+assignment. Worth checking for this pattern *every* time a component's own
+callback needs to reference its own returned box/state.
+
+All interactions (Select: open+flip, pick an option, toggle-close via
+re-clicking the trigger, close via outside click; ContextMenu: right-click
+opens at cursor, pick an item runs its handler and closes, left-click
+elsewhere closes) verified via headless-X screenshots in
+`cmd/component-select-example` and `cmd/component-contextmenu-example`.
+
+**Also noticed, not fixed (pre-existing, out of scope)**: `go test ./...`
+has a flaky test, `TestEventQueueHoverBubblesAndLeaves`
+(`layout/events_test.go`) - `HandlePointerMotion`'s `for b := range
+q.hovered` loop iterates a `map[*Box]bool` in Go's randomized order, but
+the test asserts an exact leave-event order. Confirmed via `git stash` that
+it fails identically on `HEAD` with none of this session's changes applied
+- not a regression, just never caught before. Worth a real fix (sort
+`q.hovered`'s keys, or track hover order in a slice alongside the map)
+next time someone's touching `layout/events.go`.
 
 ## Next up
 
-Nothing planned yet. Likely candidates: the `Tooltip`/`DropdownMenu`/
-`ContextMenu` wrappers `Overlay` was built for but doesn't itself provide;
-**TextInput** (needs keyboard/text-entry handling the engine has no concept
-of yet - no `EventKind` for key input at all); **Select** (dropdown -
-combines Overlay's open/closed state with a persistent selected-value
-state, same square-frame vs. "should be a chevron/circle" visual gap
-Checkbox/RadioButton hit). SDF boxes (rounded corners, borders, circles as
-real primitives instead of the nested-box/inset tricks used so far) are
-the deferred visual upgrade sitting behind most of this.
+Nothing planned yet. Likely candidates: `Tooltip` (the one `Overlay`-based
+widget still unbuilt - probably hover-triggered via `EventHoverEnter`/
+`Leave` rather than click, its own small design question); **TextInput**
+(needs keyboard/text-entry handling the engine has no concept of yet - no
+`EventKind` for key input at all, though `EventContextMenu` is a precedent
+for adding a narrowly-scoped new event kind without breaking existing
+demos); fixing the flaky hover-order test noted above. SDF boxes (rounded
+corners, borders, circles as real primitives instead of the nested-box/
+inset tricks used so far) are the deferred visual upgrade sitting behind
+most of this.
