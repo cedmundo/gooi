@@ -2,6 +2,7 @@ package layout
 
 import (
 	"fmt"
+	"sort"
 
 	"github.com/Zyko0/go-sdl3/sdl"
 	"github.com/Zyko0/go-sdl3/ttf"
@@ -1320,22 +1321,52 @@ func (b *Box) Contains(pt Vec2i) bool {
 		pt.Y >= b.Position.Y && pt.Y < b.Position.Y+b.Size.Y
 }
 
-// FindScrollableAt returns the innermost scrollable box containing pt, or nil.
-func (b *Box) FindScrollableAt(pt Vec2i) *Box {
+// paintOrder returns children sorted by ZIndex (stable, so ties keep their
+// original declaration order) - the order Render paints them in, front
+// (topmost) last. Shared with HitTest so hit-testing always agrees with what
+// was actually drawn on top.
+func paintOrder(children []*Box) []*Box {
+	ordered := make([]*Box, len(children))
+	copy(ordered, children)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		return ordered[i].ZIndex < ordered[j].ZIndex
+	})
+	return ordered
+}
+
+// HitTest returns the root(b)-to-leaf chain of every box whose bounds
+// contain pt, descending in paint order (same ZIndex/declaration-order
+// priority as Render) so the last element is the topmost box actually under
+// the point. Returns nil if pt falls outside b's own bounds.
+//
+// Only recursing into a child once its own Contains(pt) has already passed
+// reproduces Render's per-level scissor clipping (each box clips its
+// children to its own Position/Size before drawing them) without tracking a
+// separate clip-rect stack: a path can never reach into a descendant whose
+// bounds sit outside an ancestor's, exactly mirroring what's visible.
+func (b *Box) HitTest(pt Vec2i) []*Box {
 	if !b.Contains(pt) {
 		return nil
 	}
-
-	for _, child := range b.Children {
-		if found := child.FindScrollableAt(pt); found != nil {
-			return found
+	ordered := paintOrder(b.Children)
+	for i := len(ordered) - 1; i >= 0; i-- {
+		if path := ordered[i].HitTest(pt); path != nil {
+			return append([]*Box{b}, path...)
 		}
 	}
+	return []*Box{b}
+}
 
-	// a wrap container can still overflow its cross axis (more lines than fit),
-	// so it's scrollable too, same as a plain OverflowScroll box.
-	if b.Overflow == OverflowScroll || b.Overflow == OverflowWrap {
-		return b
+// FindScrollableAt returns the innermost, topmost scrollable box containing
+// pt, or nil.
+func (b *Box) FindScrollableAt(pt Vec2i) *Box {
+	path := b.HitTest(pt)
+	for i := len(path) - 1; i >= 0; i-- {
+		// a wrap container can still overflow its cross axis (more lines than
+		// fit), so it's scrollable too, same as a plain OverflowScroll box.
+		if path[i].Overflow == OverflowScroll || path[i].Overflow == OverflowWrap {
+			return path[i]
+		}
 	}
 	return nil
 }

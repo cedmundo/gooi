@@ -3,7 +3,6 @@ package layout
 import (
 	_ "embed"
 	"errors"
-	"sort"
 	"unsafe"
 
 	"github.com/Zyko0/go-sdl3/img"
@@ -526,9 +525,10 @@ func (b *Box) drawText(cmdbuf *sdl.GPUCommandBuffer, pass *sdl.GPURenderPass, ct
 // then recurses into children with the scissor rect narrowed to this box's
 // bounds - same clip-then-recurse-then-restore shape the old SDL_Renderer
 // Render used, just SetScissor instead of SetClipRect. Children are painted
-// in a ZIndex-sorted copy of b.Children, not b.Children itself - sorting the
+// via paintOrder(b.Children) (box.go), not b.Children itself - sorting the
 // real slice would also reorder layout, which must stay in the caller's
-// declared order regardless of ZIndex.
+// declared order regardless of ZIndex. HitTest (box.go) uses the same
+// paintOrder helper, so hit-testing always agrees with what's drawn on top.
 func (b *Box) Render(ctx *GPUContext, cmdbuf *sdl.GPUCommandBuffer, pass *sdl.GPURenderPass, screen Vec2i, parent *Box) {
 	b.drawBox(cmdbuf, pass, ctx, screen)
 	if b.GPUTexture != nil {
@@ -536,13 +536,7 @@ func (b *Box) Render(ctx *GPUContext, cmdbuf *sdl.GPUCommandBuffer, pass *sdl.GP
 	}
 	b.drawText(cmdbuf, pass, ctx, screen)
 
-	paintOrder := make([]*Box, len(b.Children))
-	copy(paintOrder, b.Children)
-	sort.SliceStable(paintOrder, func(i, j int) bool {
-		return paintOrder[i].ZIndex < paintOrder[j].ZIndex
-	})
-
-	for _, child := range paintOrder {
+	for _, child := range paintOrder(b.Children) {
 		pass.SetScissor(&sdl.Rect{
 			X: int32(b.Position.X), Y: int32(b.Position.Y),
 			W: int32(b.Size.X), H: int32(b.Size.Y),
