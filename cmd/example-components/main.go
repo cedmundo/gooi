@@ -12,7 +12,23 @@ import (
 
 const fontPath = "resources/ADLaMDisplay-Regular.ttf"
 
-func makeUI(fonts *components.Fonts) *layout.Box {
+// subtitleBackground/subtitleHoverBackground are what the event-queue wiring
+// in main swaps subtitle.Color between on hover - kept alongside the body
+// Style used to build it since they need to agree on the "normal" color.
+//
+// This targets Background/Color rather than TextColor: Box.TextColor is
+// never actually applied by the GPU text pipeline (prepareTextDraws/
+// tex.frag.hlsl draw the glyph atlas as-is, with no color uniform - a
+// pre-existing gap, unrelated to event wiring, that happened to go unnoticed
+// because every demo's text color was already near-white). Background/Color
+// is a real, already-proven-working render path (drawBox's colorUniform), so
+// it's what actually demonstrates the event mechanism visually here.
+var (
+	subtitleBackground      = layout.Color{R: 40, G: 40, B: 48, A: 255}
+	subtitleHoverBackground = layout.Color{R: 70, G: 90, B: 130, A: 255}
+)
+
+func makeUI(fonts *components.Fonts) (root, subtitle *layout.Box) {
 	heading := components.Style{
 		FontPath:  fontPath,
 		FontSize:  34,
@@ -23,7 +39,7 @@ func makeUI(fonts *components.Fonts) *layout.Box {
 		FontPath:   fontPath,
 		FontSize:   18,
 		TextColor:  layout.Color{R: 200, G: 200, B: 200, A: 255},
-		Background: layout.Color{R: 40, G: 40, B: 48, A: 255},
+		Background: subtitleBackground,
 		Padding:    layout.Rect4i{Top: 8, Left: 8, Right: 8, Bottom: 8},
 	}
 
@@ -32,14 +48,14 @@ func makeUI(fonts *components.Fonts) *layout.Box {
 		panic(err)
 	}
 
-	subtitle, err := components.Label(fonts, "Label is the first component built on the layout engine.", body)
+	subtitle, err = components.Label(fonts, "Label is the first component built on the layout engine - hover it.", body)
 	if err != nil {
 		panic(err)
 	}
 	subtitle.Overflow = layout.OverflowWrap
 	subtitle.CrossResize = layout.ResizeStretch
 
-	return &layout.Box{
+	root = &layout.Box{
 		Name:     "root",
 		Color:    layout.Color{R: 30, G: 30, B: 30, A: 255},
 		Flow:     layout.FlowVertical,
@@ -49,6 +65,7 @@ func makeUI(fonts *components.Fonts) *layout.Box {
 		Gap:      10,
 		Children: []*layout.Box{title, subtitle},
 	}
+	return root, subtitle
 }
 
 func main() {
@@ -76,9 +93,19 @@ func main() {
 	}
 	defer ctx.Destroy()
 
-	ui := makeUI(fonts)
+	ui, subtitle := makeUI(fonts)
 	defer ui.Destroy()
 	ui.MeasureLayout(ctx.TextEngine)
+
+	queue := layout.NewEventQueue(ui)
+	queue.Register(subtitle, layout.EventHoverEnter, func(target *layout.Box, event layout.PointerEvent) error {
+		target.Color = subtitleHoverBackground
+		return nil
+	})
+	queue.Register(subtitle, layout.EventHoverLeave, func(target *layout.Box, event layout.PointerEvent) error {
+		target.Color = subtitleBackground
+		return nil
+	})
 
 	sdl.RunLoop(func() error {
 		var event sdl.Event
@@ -95,7 +122,23 @@ func main() {
 				ui.MaxSize.Y = int(event.WindowEvent().Data2)
 				ui.MeasureLayout(ctx.TextEngine)
 			}
+
+			if event.Type == sdl.EVENT_MOUSE_MOTION {
+				motion := event.MouseMotionEvent()
+				queue.HandlePointerMotion(layout.Vec2i{X: int(motion.X), Y: int(motion.Y)})
+			}
+
+			if event.Type == sdl.EVENT_MOUSE_BUTTON_DOWN {
+				button := event.MouseButtonEvent()
+				queue.HandlePointerDown(layout.Vec2i{X: int(button.X), Y: int(button.Y)})
+			}
+
+			if event.Type == sdl.EVENT_MOUSE_BUTTON_UP {
+				button := event.MouseButtonEvent()
+				queue.HandlePointerUp(layout.Vec2i{X: int(button.X), Y: int(button.Y)})
+			}
 		}
+		queue.Dispatch()
 
 		cmdbuf, err := ctx.Device.AcquireCommandBuffer()
 		if err != nil {
