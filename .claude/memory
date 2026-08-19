@@ -15,14 +15,14 @@ Package layout:
   value), Fonts/Icons (resource caches), Label, Button, IconLabel,
   IconButton, Checkbox, RadioGroup/RadioButton, Overlay (relative overlay
   primitive), Select, ContextMenu, Tooltip (all three built on Overlay),
-  Tabs (does NOT use Overlay - see below).
+  Tabs, Stepper (neither uses Overlay - see below).
 - `cmd/example-layout` - raw layout engine demo (no components).
 - `cmd/component-label-example`, `cmd/component-button-example`,
   `cmd/component-icon-example`, `cmd/component-checkbox-example`,
   `cmd/component-overlay-example`, `cmd/component-select-example`,
   `cmd/component-contextmenu-example`, `cmd/component-tabs-example`,
-  `cmd/component-tooltip-example` - one demo binary per component (or
-  closely-related group of components).
+  `cmd/component-tooltip-example`, `cmd/component-stepper-example` - one
+  demo binary per component (or closely-related group of components).
 - `resources/` - fonts/images. `layout/shaders/` - HLSL source + compiled
   SPIR-V (rebuild via `make shaders`, needs `shadercross`/`spirv-opt`).
 
@@ -324,6 +324,43 @@ upward) hovering the anchor pinned near a corner, **stays open** when the
 pointer moves from the anchor directly onto the tooltip bubble itself (the
 actual bug this design fixes), closes when the pointer leaves both
 entirely.
+
+### Stepper (2026-08-19): `[<][Text][>]`, formerly known as a numeric "Spinner"
+
+Named `Stepper` after a naming discussion (rejected `OptionSelect` - too
+easily confused with the already-existing `Select` dropdown, a
+structurally different widget). Simplest widget yet: unlike `Tabs`' headers
+(which had to skip `Button`/`wireInteractive` because a persistent "active"
+color would get stomped by its hover/press revert), Stepper's `<`/`>`
+arrows carry no persistent state of their own - just momentary
+click-to-step - so they're **plain `Button` calls** with normal hover/press
+feedback, no bespoke click wiring needed at all. No new `Style` fields, no
+new engine work, no `Overlay`. Reuses `SelectOption{ Value, Label string }`
+(`components/select.go`) directly for Stepper's options instead of a
+near-identical `StepperOption` type. Center label is a plain `Label`
+(`components/label.go`), sharing `style.Background` with the arrows so the
+row reads as one bar.
+
+`StepperState.Next()`/`Prev()` wrap around via modulo arithmetic rather
+than clamping at the ends - no natural min/max for an arbitrary option set
+the way a numeric spinner has one, and wrapping is the more common "cycle
+through a finite set" pattern (the classic settings-menu widget this is
+modeled on). A single-option list is a natural no-op:
+`(0+1)%1 == 0` lands back on the same index, so `setIndex`'s own
+already-equal guard skips firing `EventChange` - no special-casing needed.
+Like `Tabs`, takes no `root`/`textEngine` and never self-reflows (normal
+flow-nested component, no `Overlay`) - the app calls its own
+`root.MeasureLayout()` from `onChange`, same as everywhere else.
+
+Verified via headless-X screenshots clicking both arrows repeatedly:
+Normal → Hard → Nightmare → (wraps) → Easy going forward, Easy → (wraps
+back) → Nightmare going backward. **Gotcha hit during verification, not a
+bug**: the row's total width changes with the current option's label
+length (`Easy` vs. `Nightmare`), which shifts the `>` arrow's absolute
+screen position between clicks - had to re-probe via hover (screenshot
+before clicking) rather than reusing one fixed coordinate across steps.
+Worth remembering for any future headless-X test against a widget whose
+size changes as part of its own interaction.
 
 ## Next up
 
