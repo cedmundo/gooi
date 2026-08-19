@@ -163,6 +163,17 @@ const (
 	AlignCenter           = "center"
 	AlignEnd              = "end"
 
+	// AlignBaseline is meaningful only for CrossAlign/AlignSelf (CSS
+	// align-items/align-self has it; justify-content/LineAlign doesn't) - it
+	// aligns each participating child's own text baseline instead of its box
+	// edges or center. Only really well-defined when the cross axis is
+	// vertical (a normal horizontal-flow row of text) - see baselineOffset's
+	// doc for what it degrades to otherwise. Used for LineAlign,
+	// axisAlignOffset/justifyOffsets don't recognize it and fall through to
+	// their Start-like default, same graceful degradation the space-* values
+	// below get when used for CrossAlign.
+	AlignBaseline = "baseline"
+
 	// The three below are meaningful only for LineAlign (CSS justify-content
 	// has them; align-items/align-self and CrossAlign/AlignSelf don't) - they
 	// distribute the line's free space *between* children instead of
@@ -361,6 +372,61 @@ func marginFar(flow FlowDirection, m Rect4i) int {
 
 func marginSum(flow FlowDirection, m Rect4i) int {
 	return marginNear(flow, m) + marginFar(flow, m)
+}
+
+// padNear/padFar are marginNear/marginFar's counterpart for a box's own
+// Padding rather than a child's Margin.
+func padNear(flow FlowDirection, p Rect4i) int {
+	if flow == FlowHorizontal {
+		return p.Left
+	}
+	return p.Top
+}
+
+func padFar(flow FlowDirection, p Rect4i) int {
+	if flow == FlowHorizontal {
+		return p.Right
+	}
+	return p.Bottom
+}
+
+// baselineOffset is the distance, on the cross axis, from the near edge of
+// child's margin box to its text baseline - what every AlignBaseline sibling
+// aligns against. Only meaningful when crossAxis is vertical (b.Flow is
+// Horizontal, a normal row of text): a text box's baseline sits
+// Font.Ascent() pixels below the top of its own padding box. Anything else -
+// a plain color/image box, or a text box on a horizontal cross axis where
+// "ascent" doesn't apply - synthesizes a baseline at its own far edge
+// instead, same as CSS does for a non-text element without one of its own,
+// so it behaves like AlignEnd relative to its baseline-aligned siblings.
+func baselineOffset(crossAxis FlowDirection, child *Box) int {
+	near := marginNear(crossAxis, child.Margin)
+	if crossAxis == FlowVertical && child.Text != "" && child.Font != nil {
+		return near + child.Padding.Top + int(child.Font.Ascent())
+	}
+	return near + *axisPtr(crossAxis, &child.Size) + marginFar(crossAxis, child.Margin)
+}
+
+// maxBaselineOffset is the largest baselineOffset among children whose
+// effective CrossAlign is AlignBaseline - the shared baseline every one of
+// them is positioned against. ok is false when none of children use
+// AlignBaseline, so callers can fall back to the ordinary axisAlignOffset
+// path entirely (this project's shared-baseline calculation isn't spec-
+// accurate for the case where the combined ascent+descent of participants
+// would need more room than the line/box's own cross size already provides -
+// a known simplification, same spirit as stretchPass's non-iterative shrink).
+func maxBaselineOffset(crossAxis FlowDirection, parent *Box, children []*Box) (offset int, ok bool) {
+	for _, child := range children {
+		if effectiveCrossAlign(parent, child) != AlignBaseline {
+			continue
+		}
+		off := baselineOffset(crossAxis, child)
+		if !ok || off > offset {
+			offset = off
+			ok = true
+		}
+	}
+	return offset, ok
 }
 
 // growWeight/shrinkWeight treat an unset (zero-value) Grow/Shrink as weight 1,
@@ -853,6 +919,11 @@ func (b *Box) measureWrapPositionsPass() {
 			lineOffset -= b.ScrollOffset.Y
 		}
 
+		// maxBaseline is computed per line, from only that line's
+		// AlignBaseline participants - each wrapped line is its own
+		// independent baseline-alignment context.
+		lineMaxBaseline, lineHasBaseline := maxBaselineOffset(crossAxis, b, line)
+
 		var siblingOffset int
 		for _, child := range line {
 			// child's own cross offset *within this line* - AlignStart (the
@@ -862,8 +933,14 @@ func (b *Box) measureWrapPositionsPass() {
 			// treatment as measurePositionsPass: the alignment subject is the
 			// child's size plus its own margin, then marginNear nudges the
 			// box forward from wherever that margin box landed.
-			childCrossMarginBox := *axisPtr(crossAxis, &child.Size) + marginSum(crossAxis, child.Margin)
-			childCrossOffset := axisAlignOffset(effectiveCrossAlign(b, child), lineCross, childCrossMarginBox, 0, 0) + marginNear(crossAxis, child.Margin)
+			align := effectiveCrossAlign(b, child)
+			var childCrossOffset int
+			if align == AlignBaseline && lineHasBaseline {
+				childCrossOffset = lineMaxBaseline - baselineOffset(crossAxis, child)
+			} else {
+				childCrossMarginBox := *axisPtr(crossAxis, &child.Size) + marginSum(crossAxis, child.Margin)
+				childCrossOffset = axisAlignOffset(align, lineCross, childCrossMarginBox, 0, 0) + marginNear(crossAxis, child.Margin)
+			}
 
 			if b.Flow == FlowHorizontal {
 				child.Position.X = b.Position.X + lineOffset + siblingOffset + child.Margin.Left
@@ -955,6 +1032,10 @@ func (b *Box) measurePositionsPass() {
 		lineOffset, betweenGap = justifyOffsets(b.LineAlign, b.Size.Y, lineChildrenSize, len(flowChildren), b.Gap, b.Padding.Top, b.Padding.Bottom)
 	}
 
+	crossSize := *axisPtr(crossAxis, &b.Size)
+	crossPadNear, crossPadFar := padNear(crossAxis, b.Padding), padFar(crossAxis, b.Padding)
+	maxBaseline, hasBaseline := maxBaselineOffset(crossAxis, b, flowChildren)
+
 	// Move each child to its position relative to its parent and its sibblings,
 	for _, child := range flowChildren {
 		// child's own cross offset, independent of its siblings - AlignStart
@@ -964,12 +1045,15 @@ func (b *Box) measurePositionsPass() {
 		// subject is the child's *margin box* (own size plus its near/far
 		// margin), matching CSS align-items - marginNear then nudges the
 		// child's own box forward from wherever that margin box landed.
+		// AlignBaseline instead positions the child so its own baseline lands
+		// at maxBaseline, computed above from every AlignBaseline sibling.
+		align := effectiveCrossAlign(b, child)
 		var crossOffset int
-		childCrossMarginBox := *axisPtr(crossAxis, &child.Size) + marginSum(crossAxis, child.Margin)
-		if b.Flow == FlowHorizontal {
-			crossOffset = axisAlignOffset(effectiveCrossAlign(b, child), b.Size.Y, childCrossMarginBox, b.Padding.Top, b.Padding.Bottom) + marginNear(crossAxis, child.Margin)
+		if align == AlignBaseline && hasBaseline {
+			crossOffset = crossPadNear + maxBaseline - baselineOffset(crossAxis, child)
 		} else {
-			crossOffset = axisAlignOffset(effectiveCrossAlign(b, child), b.Size.X, childCrossMarginBox, b.Padding.Left, b.Padding.Right) + marginNear(crossAxis, child.Margin)
+			childCrossMarginBox := *axisPtr(crossAxis, &child.Size) + marginSum(crossAxis, child.Margin)
+			crossOffset = axisAlignOffset(align, crossSize, childCrossMarginBox, crossPadNear, crossPadFar) + marginNear(crossAxis, child.Margin)
 		}
 
 		if b.Flow == FlowHorizontal {
@@ -1079,7 +1163,7 @@ func justifyRow(name string, align Alignment, color Color) *Box {
 	}
 }
 
-func makeUI(font *ttf.Font, happyFaceTexture *sdl.GPUTexture, happyFaceSize Vec2i) *Box {
+func makeUI(font, bigFont *ttf.Font, happyFaceTexture *sdl.GPUTexture, happyFaceSize Vec2i) *Box {
 	// paragraph wraps to root's width and grows tall enough to fit however many
 	// lines that takes - both driven entirely by its own content, independent of
 	// its sibling below, so there's no risk of the sibling's stretch allocation
@@ -1320,6 +1404,33 @@ func makeUI(font *ttf.Font, happyFaceTexture *sdl.GPUTexture, happyFaceSize Vec2
 		},
 	}
 
+	// baselineDemo: CrossAlign: AlignBaseline aligns each child's own text
+	// baseline instead of its box edges - bigText (a larger font size) and
+	// smallText (the regular one) sit so their glyph baselines line up
+	// exactly, even though their boxes are very different heights. plainBox
+	// has no text of its own, so it synthesizes a baseline at its bottom
+	// edge (same as CSS for a non-text element), which lines up with the
+	// same baseline. centeredBox opts out via AlignSelf: AlignCenter, to
+	// contrast against its baseline-aligned siblings - it centers in the
+	// row's full height instead of following the shared baseline.
+	baselineDemo := &Box{
+		Name:       "baselineDemo",
+		Color:      Color{R: 45, G: 45, B: 55, A: 255},
+		Flow:       FlowHorizontal,
+		LineAlign:  AlignStart,
+		CrossAlign: AlignBaseline,
+		MinSize:    Vec2i{X: 460, Y: 90},
+		MaxSize:    Vec2i{X: 460, Y: 90},
+		Padding:    Rect4i{Top: 8, Left: 8, Right: 8, Bottom: 8},
+		Gap:        16,
+		Children: []*Box{
+			{Name: "bigText", Text: "Big", Font: bigFont, TextColor: Color{R: 230, G: 230, B: 230, A: 255}},
+			{Name: "smallText", Text: "small text", Font: font, TextColor: Color{R: 230, G: 230, B: 230, A: 255}},
+			{Name: "plainBox", Color: Color{R: 220, G: 90, B: 90, A: 255}, MinSize: Vec2i{X: 40, Y: 30}},
+			{Name: "centeredBox", Color: Color{R: 90, G: 200, B: 220, A: 255}, MinSize: Vec2i{X: 24, Y: 60}, AlignSelf: AlignCenter},
+		},
+	}
+
 	// justifyDemo stacks three rows of four identical-sized blocks, one per
 	// space-* LineAlign mode, so the different distribution patterns (and Gap
 	// acting as a spacing floor under all three) are directly comparable.
@@ -1344,11 +1455,11 @@ func makeUI(font *ttf.Font, happyFaceTexture *sdl.GPUTexture, happyFaceSize Vec2
 		Name:     "root",
 		Color:    Color{R: 30, G: 30, B: 30, A: 255},
 		Flow:     FlowVertical,
-		MinSize:  Vec2i{X: 500, Y: 1282},
-		MaxSize:  Vec2i{X: 500, Y: 1282},
+		MinSize:  Vec2i{X: 500, Y: 1382},
+		MaxSize:  Vec2i{X: 500, Y: 1382},
 		Padding:  Rect4i{Top: 10, Bottom: 10, Left: 10, Right: 10},
 		Gap:      10,
-		Children: []*Box{paragraph, a, vScroll, hScroll, growDemo, shrinkDemo, pctDemo, alignSelfDemo, justifyDemo, marginDemo},
+		Children: []*Box{paragraph, a, vScroll, hScroll, growDemo, shrinkDemo, pctDemo, alignSelfDemo, justifyDemo, marginDemo, baselineDemo},
 	}
 	return root
 }
@@ -1382,7 +1493,15 @@ func main() {
 	}
 	defer font.Close()
 
-	ctx, err := NewGPUContext("Flexbox", 500, 1282)
+	// bigFont only exists for baselineDemo, to give AlignBaseline two
+	// different font sizes to visibly line up.
+	bigFont, err := ttf.OpenFont("ADLaMDisplay-Regular.ttf", 34)
+	if err != nil {
+		panic(err)
+	}
+	defer bigFont.Close()
+
+	ctx, err := NewGPUContext("Flexbox", 500, 1382)
 	if err != nil {
 		panic(err)
 	}
@@ -1394,7 +1513,7 @@ func main() {
 	}
 	defer ctx.Device.ReleaseTexture(happyFace)
 
-	ui := makeUI(font, happyFace, happyFaceSize)
+	ui := makeUI(font, bigFont, happyFace, happyFaceSize)
 	defer ui.Destroy()
 	ui.MeasureLayout(ctx.TextEngine)
 	// ui.Debug(0)
