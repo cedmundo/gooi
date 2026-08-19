@@ -1680,26 +1680,32 @@ func makeUI(font, bigFont *ttf.Font, happyFaceTexture *sdl.GPUTexture, happyFace
 		},
 	}
 
-	// tableDemo: a 3x3 table with deliberately uneven cell sizes per column
-	// (40/90/60) and row (30/50/30), so each column/row's independent auto-
-	// sizing is directly visible - unlike the icon grid's wrap-based layout,
-	// columns here actually line up across rows even though the cells
-	// aren't uniform. CrossResize: ResizeStretch (like paragraph/a above)
-	// stretches the table itself to root's full content width, which is far
-	// more than the columns' natural 40+90+60 sum - demonstrating
-	// distributeTableStretch: the extra width is split across the three
-	// columns in proportion to their natural size, so the 40/90/60 ratio is
-	// preserved just scaled up, not an even 3-way split.
+	// tableDemo: a 3-column table with deliberately uneven cell sizes per
+	// column (40/90/60, cycling row heights 30/50/30) so each column/row's
+	// independent auto-sizing is directly visible - unlike the icon grid's
+	// wrap-based layout, columns here actually line up across rows even
+	// though the cells aren't uniform. Exercises both stretch and scroll at
+	// once, in opposite axes: CrossResize: ResizeStretch (like paragraph/a
+	// above) stretches the table to root's full content width, demonstrating
+	// distributeTableStretch (the 40/90/60 column ratio is preserved, just
+	// scaled up, not an even 3-way split) - while a fixed MinSize/MaxSize.Y
+	// smaller than the natural 6-row content height, plus
+	// Overflow: OverflowScroll, makes it scroll vertically instead of
+	// growing to fit every row (same FindScrollableAt/wheel-handler/
+	// scissor-clip machinery vScroll already exercises - a table needed no
+	// special-casing there, only measureTablePositionsPass already
+	// subtracting ScrollOffset like every other position pass).
 	tableColWidths := []int{40, 90, 60}
 	tableRowHeights := []int{30, 50, 30}
-	tableCells := make([]*Box, 0, 9)
-	for row := range 3 {
+	const tableRows = 6
+	tableCells := make([]*Box, 0, 3*tableRows)
+	for row := range tableRows {
 		for col := range 3 {
-			shade := uint8(60 + row*40 + col*15)
+			shade := uint8(60 + (row%3)*40 + col*15)
 			tableCells = append(tableCells, &Box{
 				Name:    fmt.Sprintf("cell-%d-%d", row, col),
 				Color:   Color{R: shade, G: shade + 40, B: shade + 80, A: 255},
-				MinSize: Vec2i{X: tableColWidths[col], Y: tableRowHeights[row]},
+				MinSize: Vec2i{X: tableColWidths[col], Y: tableRowHeights[row%3]},
 			})
 		}
 	}
@@ -1710,6 +1716,9 @@ func makeUI(font, bigFont *ttf.Font, happyFaceTexture *sdl.GPUTexture, happyFace
 		Gap:         6,
 		Padding:     Rect4i{Top: 8, Left: 8, Right: 8, Bottom: 8},
 		CrossResize: ResizeStretch,
+		Overflow:    OverflowScroll,
+		MinSize:     Vec2i{Y: 140},
+		MaxSize:     Vec2i{Y: 140},
 		Children:    tableCells,
 	}
 
