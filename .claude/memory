@@ -14,14 +14,15 @@ Package layout:
 - `components/` - concrete widgets built on layout: Style (shared theme
   value), Fonts/Icons (resource caches), Label, Button, IconLabel,
   IconButton, Checkbox, RadioGroup/RadioButton, Overlay (relative overlay
-  primitive), Select, ContextMenu (both built on Overlay), Tabs (does NOT
-  use Overlay - see below).
+  primitive), Select, ContextMenu, Tooltip (all three built on Overlay),
+  Tabs (does NOT use Overlay - see below).
 - `cmd/example-layout` - raw layout engine demo (no components).
 - `cmd/component-label-example`, `cmd/component-button-example`,
   `cmd/component-icon-example`, `cmd/component-checkbox-example`,
   `cmd/component-overlay-example`, `cmd/component-select-example`,
-  `cmd/component-contextmenu-example`, `cmd/component-tabs-example` - one
-  demo binary per component (or closely-related group of components).
+  `cmd/component-contextmenu-example`, `cmd/component-tabs-example`,
+  `cmd/component-tooltip-example` - one demo binary per component (or
+  closely-related group of components).
 - `resources/` - fonts/images. `layout/shaders/` - HLSL source + compiled
   SPIR-V (rebuild via `make shaders`, needs `shadercross`/`spirv-opt`).
 
@@ -287,14 +288,49 @@ behavior). Verified via headless-X screenshots: initial tab active +
 its content shown, clicking a second header swaps both the active-header
 highlight and the content, clicking a third confirms it generalizes.
 
+### Tooltip (2026-08-19): hover-triggered, last of the Overlay-based widgets
+
+Reused `Overlay`/`AnchorBelow` exactly as-is - no new engine work at all,
+unlike `EventContextMenu` before it. The one real design risk: closing on
+the anchor's own `HoverLeave` unconditionally would flicker the tooltip
+shut the instant the pointer crosses from the anchor onto the tooltip
+bubble itself, since the bubble is a real `Box` sitting right next to the
+anchor, not off in some unreachable corner. Fixed using an already-existing
+field rather than any new engine mechanism: `PointerEvent.Path` is the
+*current* hit path at the moment an event fires (not the box that's
+leaving), so a shared `closeUnlessHoveringEither` handler - registered for
+`EventHoverLeave` on *both* the anchor and the tooltip box
+(`components/tooltip.go`) - only actually closes if `event.Path` contains
+neither. A design-review pass confirmed this is race-free: anchor and
+tooltip are siblings under `root`, so `HitTest` can never put both in the
+same path at once, meaning at most one of their `HoverLeave`s ever fires
+per motion sample, never both - no double-close, no stuck-open state.
+Deliberately no `CloseOnOutsideClick` (unlike Select/ContextMenu) - a click
+elsewhere doesn't mean "stopped hovering," hover state alone owns this
+widget's lifecycle. Returns a bare `*OverlayState`, no `TooltipState`
+wrapper, same as `ContextMenu` - no persistent value here worth its own
+state struct. `Tooltip` takes an existing caller-built `anchor` (like
+`ContextMenu`), not a build-and-return-a-new-trigger shape (like `Select`) -
+a tooltip augments an existing widget, it isn't one itself.
+
+**Known v1 gap, not fixed**: no hover-delay/dwell timer before showing -
+`EventQueue` has no timer/scheduling concept at all yet, so a real one
+would need new plumbing (same category as `EventContextMenu`), not a tweak
+to `Tooltip` itself. Shows/hides immediately on hover enter/leave instead.
+
+Verified via headless-X screenshots in `cmd/component-tooltip-example`: no
+tooltip with the pointer away from both anchors, appears (and flips
+upward) hovering the anchor pinned near a corner, **stays open** when the
+pointer moves from the anchor directly onto the tooltip bubble itself (the
+actual bug this design fixes), closes when the pointer leaves both
+entirely.
+
 ## Next up
 
-Nothing planned yet. Likely candidates: `Tooltip` (the one `Overlay`-based
-widget still unbuilt - probably hover-triggered via `EventHoverEnter`/
-`Leave` rather than click, its own small design question); **TextInput**
-(needs keyboard/text-entry handling the engine has no concept of yet - no
-`EventKind` for key input at all, though `EventContextMenu` is a precedent
-for adding a narrowly-scoped new event kind without breaking existing
-demos). SDF boxes (rounded corners, borders, circles as real primitives
-instead of the nested-box/inset tricks used so far) are the deferred
-visual upgrade sitting behind most of this.
+Nothing planned yet. **TextInput** is the main remaining candidate (needs
+keyboard/text-entry handling the engine has no concept of yet - no
+`EventKind` for key input at all, though `EventContextMenu` is a working
+precedent for adding a narrowly-scoped new event kind without breaking
+existing demos). SDF boxes (rounded corners, borders, circles as real
+primitives instead of the nested-box/inset tricks used so far) are the
+deferred visual upgrade sitting behind most of this.
