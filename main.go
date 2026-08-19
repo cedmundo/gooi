@@ -106,6 +106,34 @@ type Box struct {
 	LinePercent  float32
 	CrossPercent float32
 
+	// Columns, if > 0, makes this box a table: its Children (via the same
+	// flowChildren filter as every other layout mode, so a PositionAbsolute
+	// overlay still works untouched) are grouped row-major into rows of
+	// Columns cells each - the last row may be partial. Flow, LineAlign,
+	// CrossAlign, and a cell's own LineResize/CrossResize/Grow/Shrink/
+	// LinePercent/CrossPercent/AlignSelf are all ignored - a table has its
+	// own two-axis sizing model instead of this engine's normal single-axis
+	// flex one (CSS table auto-layout, not CSS Grid's fr-unit track
+	// algorithm): each column's width and each row's height auto-size to
+	// the widest/tallest cell (own Size plus Margin) in that column/row,
+	// and a cell's own Size is then forced to exactly its column's width
+	// and row's height, so its background fills the whole cell like an
+	// HTML <td> - a cell that wants smaller, aligned content just nests an
+	// ordinary child box inside itself instead. Margin is still respected
+	// on a cell; ZIndex already works for free, since paint order doesn't
+	// care how a box's children were laid out.
+	//
+	// Track sizing is single-pass, driven by each cell's natural
+	// (pre-table) size measured bottom-up before column widths exist -
+	// fine for label/number/icon-style cells, but a cell that needs its
+	// final width to size itself (a directly word-wrapped text cell, or a
+	// nested Overflow: OverflowWrap box) won't wrap correctly against its
+	// table-assigned column width. Overflow: OverflowScroll works normally
+	// on a table; Overflow: OverflowWrap combined with Columns isn't
+	// supported (it would fight the table's own sizing). No column/row
+	// spanning or explicit (row,col) placement.
+	Columns int
+
 	Overflow     OverflowMode
 	PositionMode PositionMode
 	AnchorX      Alignment
@@ -272,18 +300,45 @@ func (b *Box) measureFixedSizesPass(textEngine *ttf.TextEngine) {
 	// parent declared gap between children. Absolute children don't
 	// participate: they don't consume flow space.
 	flowChildren := b.flowChildren()
-	for _, child := range flowChildren {
-		if b.Flow == FlowHorizontal {
-			measure.X += child.Size.X + child.Margin.Left + child.Margin.Right + b.Gap
-			crossExtent := child.Size.Y + child.Margin.Top + child.Margin.Bottom
-			if crossExtent > measure.Y {
-				measure.Y = crossExtent
-			}
-		} else {
-			measure.Y += child.Size.Y + child.Margin.Top + child.Margin.Bottom + b.Gap
-			crossExtent := child.Size.X + child.Margin.Left + child.Margin.Right
-			if crossExtent > measure.X {
-				measure.X = crossExtent
+	if b.Columns > 0 {
+		// a table's own size is entirely track-driven (see tableTracks) -
+		// this replaces the normal single-axis sum below, and also assigns
+		// each cell's final Size right here, since nothing else sizes a
+		// table cell (stretchPass skips its own single-axis logic for a
+		// table box entirely - see its own doc).
+		colWidths, rowHeights := tableTracks(flowChildren, b.Columns)
+		for i, cell := range flowChildren {
+			col := i % b.Columns
+			row := i / b.Columns
+			cell.Size.X = colWidths[col] - marginSum(FlowHorizontal, cell.Margin)
+			cell.Size.Y = rowHeights[row] - marginSum(FlowVertical, cell.Margin)
+		}
+		for _, w := range colWidths {
+			measure.X += w
+		}
+		if len(colWidths) > 1 {
+			measure.X += (len(colWidths) - 1) * b.Gap
+		}
+		for _, h := range rowHeights {
+			measure.Y += h
+		}
+		if len(rowHeights) > 1 {
+			measure.Y += (len(rowHeights) - 1) * b.Gap
+		}
+	} else {
+		for _, child := range flowChildren {
+			if b.Flow == FlowHorizontal {
+				measure.X += child.Size.X + child.Margin.Left + child.Margin.Right + b.Gap
+				crossExtent := child.Size.Y + child.Margin.Top + child.Margin.Bottom
+				if crossExtent > measure.Y {
+					measure.Y = crossExtent
+				}
+			} else {
+				measure.Y += child.Size.Y + child.Margin.Top + child.Margin.Bottom + b.Gap
+				crossExtent := child.Size.X + child.Margin.Left + child.Margin.Right
+				if crossExtent > measure.X {
+					measure.X = crossExtent
+				}
 			}
 		}
 	}
@@ -315,8 +370,9 @@ func (b *Box) measureFixedSizesPass(textEngine *ttf.TextEngine) {
 	measure.X += b.Padding.Left + b.Padding.Right
 	measure.Y += b.Padding.Top + b.Padding.Bottom
 
-	// remove latest gap (fence post problem)
-	if len(flowChildren) > 0 {
+	// remove latest gap (fence post problem) - not needed for a table, whose
+	// measure.X/Y above are already an exact track-count-aware sum.
+	if b.Columns == 0 && len(flowChildren) > 0 {
 		if b.Flow == FlowHorizontal {
 			measure.X -= b.Gap
 		} else {
@@ -465,6 +521,18 @@ func resolvedPercentSize(pct float32, available, minSize, maxSize int) int {
 }
 
 func (b *Box) stretchPass() {
+	if b.Columns > 0 {
+		// a table cell's Size is already final (assigned in
+		// measureFixedSizesPass, from its column/row track) - there's no
+		// single-axis grow/shrink/percent/cross-stretch to do for a table,
+		// just recurse into each child's own subtree, same as the
+		// unconditional recursion below for every other box.
+		for _, child := range b.Children {
+			child.stretchPass()
+		}
+		return
+	}
+
 	flowChildren := b.flowChildren()
 
 	lineFlow := b.Flow
@@ -683,6 +751,27 @@ func lineCrossSize(line []*Box, flow FlowDirection) int {
 	return size
 }
 
+// tableTracks computes each column's width and each row's height for a
+// table box (Columns > 0) - column N's width is the largest Size.X (plus
+// left/right Margin) among every cell whose index % columns == N, row-major;
+// row height is the same idea over index / columns. Called from both
+// measureFixedSizesPass (to size the table itself and assign each cell's
+// final Size) and measureTablePositionsPass (to lay cells out) - cheap
+// enough to recompute rather than cache, same established pattern wrapLines
+// already uses across wrapPass and measureWrapPositionsPass.
+func tableTracks(cells []*Box, columns int) (colWidths, rowHeights []int) {
+	rows := (len(cells) + columns - 1) / columns
+	colWidths = make([]int, columns)
+	rowHeights = make([]int, rows)
+	for i, cell := range cells {
+		col := i % columns
+		row := i / columns
+		colWidths[col] = max(colWidths[col], cell.Size.X+marginSum(FlowHorizontal, cell.Margin))
+		rowHeights[row] = max(rowHeights[row], cell.Size.Y+marginSum(FlowVertical, cell.Margin))
+	}
+	return colWidths, rowHeights
+}
+
 // textWrapWidth is the pixel width text should wrap to, 0 meaning
 // single-line/unwrapped (per TTF's convention). Shared between layout sizing
 // (updateTextSize, below) and visual wrapping (gpu.go's prepareTextDraws) so
@@ -880,6 +969,43 @@ func effectiveCrossAlign(parent, child *Box) Alignment {
 	return parent.CrossAlign
 }
 
+// measureTablePositionsPass positions a table's cells (Columns > 0) at
+// cumulative column-X/row-Y offsets built from tableTracks - the same tracks
+// measureFixedSizesPass already used to size the table and every cell, so
+// this call is idempotent (a cell's Size already equals its track size minus
+// its own margin, same established pattern wrapLines already gets called
+// fresh from multiple passes).
+func (b *Box) measureTablePositionsPass() {
+	cells := b.flowChildren()
+	if len(cells) == 0 {
+		return
+	}
+
+	colWidths, rowHeights := tableTracks(cells, b.Columns)
+
+	colX := make([]int, len(colWidths))
+	x := b.Padding.Left
+	for i, w := range colWidths {
+		colX[i] = x
+		x += w + b.Gap
+	}
+
+	rowY := make([]int, len(rowHeights))
+	y := b.Padding.Top
+	for i, h := range rowHeights {
+		rowY[i] = y
+		y += h + b.Gap
+	}
+
+	for i, cell := range cells {
+		col := i % b.Columns
+		row := i / b.Columns
+		cell.Position.X = b.Position.X + colX[col] + cell.Margin.Left - b.ScrollOffset.X
+		cell.Position.Y = b.Position.Y + rowY[row] + cell.Margin.Top - b.ScrollOffset.Y
+		cell.measurePositionsPass()
+	}
+}
+
 // measureWrapPositionsPass positions children across multiple lines (rows for
 // horizontal flow, columns for vertical flow) instead of a single one.
 // LineAlign applies independently within each line. CrossAlign works at two
@@ -1003,6 +1129,11 @@ func (b *Box) measurePositionsPass() {
 		if child.PositionMode == PositionAbsolute {
 			b.positionAbsoluteChild(child)
 		}
+	}
+
+	if b.Columns > 0 {
+		b.measureTablePositionsPass()
+		return
 	}
 
 	if b.Overflow == OverflowWrap {
@@ -1465,6 +1596,35 @@ func makeUI(font, bigFont *ttf.Font, happyFaceTexture *sdl.GPUTexture, happyFace
 		},
 	}
 
+	// tableDemo: a 3x3 table with deliberately uneven cell sizes per column
+	// (40/90/60) and row (30/50/30), so each column/row's independent auto-
+	// sizing is directly visible - unlike the icon grid's wrap-based layout,
+	// columns here actually line up across rows even though the cells
+	// aren't uniform. Left without a MinSize/MaxSize override, unlike most
+	// other demos which pin a fixed 460px width, so the table also
+	// demonstrates auto-sizing to its own natural content.
+	tableColWidths := []int{40, 90, 60}
+	tableRowHeights := []int{30, 50, 30}
+	tableCells := make([]*Box, 0, 9)
+	for row := range 3 {
+		for col := range 3 {
+			shade := uint8(60 + row*40 + col*15)
+			tableCells = append(tableCells, &Box{
+				Name:    fmt.Sprintf("cell-%d-%d", row, col),
+				Color:   Color{R: shade, G: shade + 40, B: shade + 80, A: 255},
+				MinSize: Vec2i{X: tableColWidths[col], Y: tableRowHeights[row]},
+			})
+		}
+	}
+	tableDemo := &Box{
+		Name:     "tableDemo",
+		Color:    Color{R: 45, G: 45, B: 55, A: 255},
+		Columns:  3,
+		Gap:      6,
+		Padding:  Rect4i{Top: 8, Left: 8, Right: 8, Bottom: 8},
+		Children: tableCells,
+	}
+
 	justifyDemo := &Box{
 		Name:       "justifyDemo",
 		Color:      Color{R: 45, G: 45, B: 55, A: 255},
@@ -1486,11 +1646,11 @@ func makeUI(font, bigFont *ttf.Font, happyFaceTexture *sdl.GPUTexture, happyFace
 		Name:     "root",
 		Color:    Color{R: 30, G: 30, B: 30, A: 255},
 		Flow:     FlowVertical,
-		MinSize:  Vec2i{X: 500, Y: 1482},
-		MaxSize:  Vec2i{X: 500, Y: 1482},
+		MinSize:  Vec2i{X: 500, Y: 1630},
+		MaxSize:  Vec2i{X: 500, Y: 1630},
 		Padding:  Rect4i{Top: 10, Bottom: 10, Left: 10, Right: 10},
 		Gap:      10,
-		Children: []*Box{paragraph, a, vScroll, hScroll, growDemo, shrinkDemo, pctDemo, alignSelfDemo, justifyDemo, marginDemo, baselineDemo, zIndexDemo},
+		Children: []*Box{paragraph, a, vScroll, hScroll, growDemo, shrinkDemo, pctDemo, alignSelfDemo, justifyDemo, marginDemo, baselineDemo, zIndexDemo, tableDemo},
 	}
 	return root
 }
@@ -1532,7 +1692,7 @@ func main() {
 	}
 	defer bigFont.Close()
 
-	ctx, err := NewGPUContext("Flexbox", 500, 1482)
+	ctx, err := NewGPUContext("Flexbox", 500, 1630)
 	if err != nil {
 		panic(err)
 	}
