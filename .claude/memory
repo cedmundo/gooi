@@ -15,14 +15,16 @@ Package layout:
   value), Fonts/Icons (resource caches), Label, Button, IconLabel,
   IconButton, Checkbox, RadioGroup/RadioButton, Overlay (relative overlay
   primitive), Select, ContextMenu, Tooltip (all three built on Overlay),
-  Tabs, Stepper (neither uses Overlay - see below).
+  Tabs, Stepper, TextInput (see below - first component needing keyboard
+  focus, not just Overlay).
 - `cmd/example-layout` - raw layout engine demo (no components).
 - `cmd/component-label-example`, `cmd/component-button-example`,
   `cmd/component-icon-example`, `cmd/component-checkbox-example`,
   `cmd/component-overlay-example`, `cmd/component-select-example`,
   `cmd/component-contextmenu-example`, `cmd/component-tabs-example`,
-  `cmd/component-tooltip-example`, `cmd/component-stepper-example` - one
-  demo binary per component (or closely-related group of components).
+  `cmd/component-tooltip-example`, `cmd/component-stepper-example`,
+  `cmd/component-textinput-example` - one demo binary per component (or
+  closely-related group of components).
 - `resources/` - fonts/images. `layout/shaders/` - HLSL source + compiled
   SPIR-V (rebuild via `make shaders`, needs `shadercross`/`spirv-opt`).
 
@@ -362,12 +364,111 @@ before clicking) rather than reusing one fixed coordinate across steps.
 Worth remembering for any future headless-X test against a widget whose
 size changes as part of its own interaction.
 
+### TextInput (2026-08-19): keyboard focus, keyboard events, and a real caret
+
+The biggest feature this session - the first component needing concepts
+the engine had none of at all: keyboard focus, a keyboard event pipeline,
+and a pixel-positioned text caret. User was asked and explicitly chose a
+real caret over a much simpler "splice a cursor character into the
+displayed text" trick, accepting new engine surface for it.
+
+**Focus** (`layout/events.go`): `EventQueue` gained a `focused *Box`
+field and `Focus(box *Box)` (fires `EventBlur` on the old focused box,
+`EventFocus` on the new one, no-op if unchanged). `HandlePointerDown`
+gained one new check - **and a placement bug the design-review pass
+caught before it shipped**: the blur-if-clicked-outside check must run
+*before* the existing `if len(path) == 0 { return }` early return, not
+after, or clicking entirely outside everything (empty hit path) would
+never blur anything - the exact case it's meant to handle. This is a
+behavior change to an existing method's *body* (not signature) - confirmed
+safe/dead-code for all 8 prior demos since `focused` only ever becomes
+non-nil once something calls `Focus`, which only `TextInput` does. Kept
+inline rather than a separate opt-in method (unlike `EventContextMenu`/
+`HandleContextMenu`) because outside-click blur is inherently something
+every focusable component needs for free - factoring it out would just
+make each one re-implement the same logic `Overlay.CloseOnOutsideClick`
+already shows is easy to get subtly wrong.
+
+**Keyboard pipeline**: `EventTextInput`/`EventKeyDown` (new `EventKind`s)
++ `HandleTextInput(text string)`/`HandleKeyDown(key Key)` (no-op if
+nothing focused, otherwise target `focused` directly - no hit-test path,
+since focus is exclusive to one box). `Key` is a small new SDL-free enum
+(`KeyBackspace/Delete/Left/Right/Home/End/Enter/Escape`) - deliberately
+NOT `sdl.Keycode` directly, since `events.go`/`events_test.go` are the
+only `layout` files with zero `go-sdl3` dependency, which is what keeps
+`EventQueue` unit-testable without cgo; the app translates via a small
+`switch` (`cmd/component-textinput-example`'s `toKey`). `PointerEvent`
+gained `Text`/`Key` fields, same "one event struct for everything" shape
+`EventChange`/`EventCustom` already established.
+
+**The caret** (`layout/box.go`): one new method, `Box.CaretOffset(byteOffset
+int) (Vec2i, bool)`, built on `ttfText.SubString` (`TTF_GetTextSubString`)
+- the *official* SDL_ttf API for cursor/IME positioning, found by reading
+`ttfText`'s own doc comment (which already explains `Font.StringSize` is
+known broken against this project's installed libSDL3_ttf.so, so
+`ttfText`-based measurement is the one proven-working path). Returns an
+*absolute* screen position (same coordinate space as `Position` itself),
+which `components/textinput.go` converts to a `PositionAbsolute` caret
+box's `Offset` via the exact `absolute - parent.Position -
+parent.Padding.Left/Top` arithmetic `Overlay.OpenAt` already established
+for `AlignStart` - confirmed by design review to hold for any wrapper
+padding, not just Overlay's zero-padding case. **Empirically verified via
+headless-X screenshot** that `SubString(len(Value))` (caret at the very
+end of the text) places the caret correctly - this was the one thing the
+design review flagged as doc-verified-but-not-run, and it worked on the
+first try.
+
+`Box.Text`'s own doc comment states a hard rule - "it should have no
+Children (mixing text and child boxes in one box isn't supported)" - so
+the caret can't be a child of the text-leaf box; `components/textinput.go`
+wraps a plain (no-`Text`) container `box` around a `textLabel` (the text
+leaf) and a `caretBox` (a thin filled `PositionAbsolute` sibling,
+attach/detach-from-Children as its visibility toggle, same convention
+`Overlay` uses - not just alpha'd out). `caretBox` needed an explicit
+`MinSize == MaxSize` (same "childless box needs a forced footprint" trick
+`Checkbox`'s frame used) since it has no `Text` for anything to
+auto-measure.
+
+Every edit/move does a two-`MeasureLayout` dance (`TextInputState.
+reposition`/`commit`) - same "learn geometry, fix an Offset, measure again
+so it propagates" shape `Overlay.OpenAt` uses, except this one runs on
+*every keystroke*, not just on open. Accepted as a known cost (walks the
+whole tree from `root` twice per keystroke, not just the input's own
+subtree), not fixed now - a candidate for a future optimization if a real
+app's tree gets large enough for it to matter.
+
+`TextInput` also takes a `*sdl.Window` - a new kind of dependency no other
+component needs, but SDL3 requires `window.StartTextInput()`/
+`StopTextInput()` for `EVENT_TEXT_INPUT` to fire at all, and forgetting it
+is an easy, silent footgun, so the component calls it itself on
+focus/blur rather than leaving it to the app.
+
+Backspace/Delete/Left/Right are UTF-8 rune-aware
+(`utf8.DecodeLastRuneInString`/`DecodeRuneInString`), not naive
+`caret±1`, so a multi-byte character can't be split. Enter/Escape both
+just blur in v1 (no revert-on-Escape - would need snapshotting the
+pre-focus value, deferred). Caret resets to the end of the text on every
+focus (v1 simplification - no click-position-to-caret-index mapping,
+which would need a related but separate SDL_ttf API,
+`SubStringForPoint`).
+
+Verified via headless-X screenshots covering the full interaction set:
+unfocused render, focus (colors + caret at the end), typing (text and
+caret both advance, `onChange` fires), Left arrow (caret moves without
+firing `EventChange`), Backspace and Delete (correct character removed,
+byte-math double-checked against the actual screenshot text), Home/End,
+blur (caret disappears, colors revert), and refocus (caret resets to the
+end again).
+
 ## Next up
 
-Nothing planned yet. **TextInput** is the main remaining candidate (needs
-keyboard/text-entry handling the engine has no concept of yet - no
-`EventKind` for key input at all, though `EventContextMenu` is a working
-precedent for adding a narrowly-scoped new event kind without breaking
-existing demos). SDF boxes (rounded corners, borders, circles as real
-primitives instead of the nested-box/inset tricks used so far) are the
-deferred visual upgrade sitting behind most of this.
+Nothing planned yet. Every component originally scoped this session is
+now done: Checkbox, RadioGroup, Overlay, Select, ContextMenu, Tabs,
+Tooltip, Stepper, TextInput. SDF boxes (rounded corners, borders, circles
+as real primitives instead of the nested-box/inset tricks used throughout)
+are the deferred visual upgrade sitting behind most of this and still
+haven't been scheduled. Possible next candidates beyond that: text
+selection/copy-paste for TextInput (deferred v1 gaps), a
+click-position-to-caret-index mapping (`SubStringForPoint`), revert-on-
+Escape, or a performance pass on TextInput's per-keystroke double
+full-tree `MeasureLayout`.

@@ -924,6 +924,27 @@ func (b *Box) updateTextSize() {
 	}
 }
 
+// CaretOffset returns the absolute screen position (same coordinate space
+// as Position itself) where a text caret immediately before byteOffset
+// into Text should be drawn, and whether it could be determined at all
+// (false if there's no ttfText yet - Text=="" or MeasureLayout hasn't run
+// since Text was last set). Uses ttfText.SubString (TTF_GetTextSubString),
+// the same glyph-shaping-aware object already used for sizing above - see
+// ttfText's own doc comment for why Font.StringSize isn't used instead.
+func (b *Box) CaretOffset(byteOffset int) (Vec2i, bool) {
+	if b.ttfText == nil {
+		return Vec2i{}, false
+	}
+	sub, err := b.ttfText.SubString(int32(byteOffset))
+	if err != nil {
+		return Vec2i{}, false
+	}
+	return Vec2i{
+		X: b.Position.X + b.Padding.Left + int(sub.Rect.X),
+		Y: b.Position.Y + b.Padding.Top + int(sub.Rect.Y),
+	}, true
+}
+
 func (b *Box) wrapPass() {
 	// tranverse children first
 	for _, child := range b.Children {

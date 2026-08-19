@@ -16,19 +16,46 @@ const (
 	EventClick
 	EventChange
 	EventContextMenu
+	EventFocus
+	EventBlur
+	EventTextInput
+	EventKeyDown
 	EventCustom
+)
+
+// Key identifies the small set of non-printable keys a text-editing
+// component cares about - deliberately not a full scancode/keycode table.
+// Kept SDL-free on purpose: events.go/events_test.go are the only layout
+// files with zero go-sdl3 dependency, which is what keeps EventQueue
+// unit-testable without cgo - the app translates from sdl.Keycode via a
+// small switch (see cmd/component-textinput-example), not the engine.
+type Key int
+
+const (
+	KeyBackspace Key = iota
+	KeyDelete
+	KeyLeft
+	KeyRight
+	KeyHome
+	KeyEnd
+	KeyEnter
+	KeyEscape
 )
 
 // PointerEvent is what a Handler receives. Target is the Box the handler
 // was registered against; Path is the full HitTest result at the moment
 // this event was generated (nil for a PushEvent-originated event, which
 // isn't tied to a hit-test) so a handler can inspect siblings/ancestors;
-// Queue lets a handler push further events (see PushEvent).
+// Queue lets a handler push further events (see PushEvent). Text/Key are
+// only meaningful for EventTextInput/EventKeyDown respectively, same as
+// Point/Path are meaningless for EventChange/EventCustom already.
 type PointerEvent struct {
 	Kind   EventKind
 	Target *Box
 	Point  Vec2i
 	Path   []*Box
+	Text   string
+	Key    Key
 	Queue  *EventQueue
 }
 
@@ -61,6 +88,7 @@ type EventQueue struct {
 	hovered     map[*Box]bool
 	hoveredPath []*Box
 	pressedPath []*Box
+	focused     *Box
 	pending     []PointerEvent
 }
 
@@ -113,6 +141,33 @@ func (q *EventQueue) HandlePointerMotion(pt Vec2i) {
 	q.hoveredPath = path
 }
 
+// pathContains reports whether box appears anywhere in path.
+func pathContains(path []*Box, box *Box) bool {
+	for _, b := range path {
+		if b == box {
+			return true
+		}
+	}
+	return false
+}
+
+// Focus sets which single Box receives HandleTextInput/HandleKeyDown
+// events, firing EventBlur on the previously-focused box (if any) and
+// EventFocus on box (if non-nil). Pass nil to blur without focusing
+// anything new. A no-op if box is already focused.
+func (q *EventQueue) Focus(box *Box) {
+	if q.focused == box {
+		return
+	}
+	if q.focused != nil {
+		q.pending = append(q.pending, PointerEvent{Kind: EventBlur, Target: q.focused, Queue: q})
+	}
+	q.focused = box
+	if box != nil {
+		q.pending = append(q.pending, PointerEvent{Kind: EventFocus, Target: box, Queue: q})
+	}
+}
+
 // HandlePointerDown re-hit-tests root at pt and, if it hit anything, arms
 // the whole hit path as pressed and enqueues PressDown for every box on it
 // - same whole-path bubbling as HandlePointerMotion, not just the topmost
@@ -120,8 +175,23 @@ func (q *EventQueue) HandlePointerMotion(pt Vec2i) {
 // against its own outer box, which sits partway up the path from whichever
 // leaf (icon or label) the pointer actually lands on, not at the very end
 // of it.
+//
+// Also blurs whatever's currently focused if this click's path doesn't
+// include it - checked before the empty-path early return below, not
+// after, so a click that misses everything (path is empty) still blurs.
+// Kept inline here rather than a separate opt-in method (unlike
+// HandleContextMenu): focus-clearing is inherently a cross-cutting
+// pointer-down concern every focusable component needs for free, not a
+// per-component opt-in - factoring it out would just make each one
+// re-implement the same outside-click-blur logic Overlay.CloseOnOutsideClick
+// already shows is easy to get subtly wrong. Safe/dead-code for every
+// existing demo: focused only ever becomes non-nil once something calls
+// Focus, which today only TextInput does.
 func (q *EventQueue) HandlePointerDown(pt Vec2i) {
 	path := q.root.HitTest(pt)
+	if q.focused != nil && !pathContains(path, q.focused) {
+		q.Focus(nil)
+	}
 	if len(path) == 0 {
 		return
 	}
@@ -169,6 +239,28 @@ func (q *EventQueue) HandleContextMenu(pt Vec2i) {
 	for _, b := range path {
 		q.pending = append(q.pending, PointerEvent{Kind: EventContextMenu, Target: b, Point: pt, Path: path, Queue: q})
 	}
+}
+
+// HandleTextInput enqueues EventTextInput, carrying the typed/composed
+// text fragment, for whichever box is currently focused (see Focus) - a
+// no-op if nothing is. Unlike the pointer Handle* methods, this targets
+// only the focused box directly, not a hit-test path: focus is exclusive
+// to one box, there's no "path" for keyboard input to bubble along.
+func (q *EventQueue) HandleTextInput(text string) {
+	if q.focused == nil {
+		return
+	}
+	q.pending = append(q.pending, PointerEvent{Kind: EventTextInput, Target: q.focused, Text: text, Queue: q})
+}
+
+// HandleKeyDown enqueues EventKeyDown, carrying which key was pressed, for
+// whichever box is currently focused - a no-op if nothing is. Same
+// focused-only targeting as HandleTextInput.
+func (q *EventQueue) HandleKeyDown(key Key) {
+	if q.focused == nil {
+		return
+	}
+	q.pending = append(q.pending, PointerEvent{Kind: EventKeyDown, Target: q.focused, Key: key, Queue: q})
 }
 
 // Dispatch drains every pending event - including ones handlers push via

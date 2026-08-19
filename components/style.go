@@ -36,6 +36,12 @@ type Style struct {
 	ActiveBackground layout.Color
 	ActiveTextColor  layout.Color
 
+	// FocusBackground/FocusTextColor are TextInput's focused-state colors,
+	// same zero-alpha-means-unset convention, falling back to Background/
+	// TextColor via EffectiveFocusBackground/EffectiveFocusTextColor.
+	FocusBackground layout.Color
+	FocusTextColor  layout.Color
+
 	Padding layout.Rect4i
 }
 
@@ -96,4 +102,21 @@ func (s Style) EffectiveActiveTextColor() layout.Color {
 		return s.TextColor
 	}
 	return s.ActiveTextColor
+}
+
+// EffectiveFocusBackground/EffectiveFocusTextColor resolve
+// FocusBackground/FocusTextColor's zero-means-unset convention, falling
+// back to Background/TextColor.
+func (s Style) EffectiveFocusBackground() layout.Color {
+	if s.FocusBackground.A == 0 {
+		return s.Background
+	}
+	return s.FocusBackground
+}
+
+func (s Style) EffectiveFocusTextColor() layout.Color {
+	if s.FocusTextColor.A == 0 {
+		return s.TextColor
+	}
+	return s.FocusTextColor
 }
