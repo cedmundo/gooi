@@ -22,6 +22,9 @@ var texFragSPV []byte
 //go:embed shaders/compiled/spirv/text.vert.spv
 var textVertSPV []byte
 
+//go:embed shaders/compiled/spirv/text.frag.spv
+var textFragSPV []byte
+
 // quadVertexUniform mirrors quad.vert.hlsl's cbuffer exactly: two float4-sized
 // slots, so there's no HLSL cbuffer packing rule to get wrong by hand.
 type quadVertexUniform struct {
@@ -29,7 +32,7 @@ type quadVertexUniform struct {
 	ScreenW, ScreenH, _pad0, _pad1 float32
 }
 
-// colorUniform mirrors box.frag.hlsl's cbuffer.
+// colorUniform mirrors box.frag.hlsl's (and text.frag.hlsl's) cbuffer.
 type colorUniform struct {
 	R, G, B, A float32
 }
@@ -112,6 +115,10 @@ func NewGPUContext(title string, w, h int) (*GPUContext, error) {
 	if err != nil {
 		return nil, errors.New("failed to create text vertex shader: " + err.Error())
 	}
+	textFrag, err := loadShader(device, textFragSPV, sdl.GPU_SHADERSTAGE_FRAGMENT, 1, 1)
+	if err != nil {
+		return nil, errors.New("failed to create text fragment shader: " + err.Error())
+	}
 
 	// alpha blending, same as the SetBlendMode(BLENDMODE_BLEND) fix from
 	// earlier - configured once per pipeline instead of once per texture.
@@ -153,11 +160,12 @@ func NewGPUContext(title string, w, h int) (*GPUContext, error) {
 
 	// text glyph geometry is data-driven (per-run vertex/index buffers from
 	// TTF_GetGPUTextDrawData), unlike box/image's generated unit quad, so this
-	// pipeline needs a real vertex input state - but reuses tex.frag.hlsl
-	// unchanged, since drawing text is just sampling TTF's own atlas texture.
+	// pipeline needs a real vertex input state. Unlike image drawing, text
+	// needs its own fragment shader (text.frag.hlsl, not tex.frag.hlsl) to
+	// tint the sampled glyph atlas by Box.TextColor - see drawText.
 	textPipeline, err := device.CreateGraphicsPipeline(&sdl.GPUGraphicsPipelineCreateInfo{
 		VertexShader:   textVert,
-		FragmentShader: texFrag,
+		FragmentShader: textFrag,
 		PrimitiveType:  sdl.GPU_PRIMITIVETYPE_TRIANGLELIST,
 		VertexInputState: sdl.GPUVertexInputState{
 			VertexBufferDescriptions: []sdl.GPUVertexBufferDescription{
@@ -178,6 +186,7 @@ func NewGPUContext(title string, w, h int) (*GPUContext, error) {
 	device.ReleaseShader(boxFrag)
 	device.ReleaseShader(texFrag)
 	device.ReleaseShader(textVert)
+	device.ReleaseShader(textFrag)
 
 	textEngine, err := ttf.CreateGPUTextEngine(device)
 	if err != nil {
@@ -509,6 +518,14 @@ func (b *Box) drawText(cmdbuf *sdl.GPUCommandBuffer, pass *sdl.GPURenderPass, ct
 	pass.BindGraphicsPipeline(ctx.TextPipeline)
 	su := screenUniform{ScreenW: float32(screen.X), ScreenH: float32(screen.Y)}
 	cmdbuf.PushVertexUniformData(0, uniformBytes(&su))
+
+	color := colorUniform{
+		R: float32(b.TextColor.R) / 255,
+		G: float32(b.TextColor.G) / 255,
+		B: float32(b.TextColor.B) / 255,
+		A: float32(b.TextColor.A) / 255,
+	}
+	cmdbuf.PushFragmentUniformData(0, uniformBytes(&color))
 
 	for _, seq := range b.textSeqs {
 		pass.BindVertexBuffers([]sdl.GPUBufferBinding{{Buffer: seq.VertexBuffer, Offset: 0}})
