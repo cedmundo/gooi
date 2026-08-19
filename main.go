@@ -111,7 +111,19 @@ type Box struct {
 	AnchorX      Alignment
 	AnchorY      Alignment
 	Offset       Vec2i
-	Children     []*Box
+
+	// ZIndex controls paint order among siblings, independent of Children's
+	// array order and unrelated to layout: Render stable-sorts a copy of
+	// each box's Children by ZIndex (default 0) before painting them, so a
+	// higher-ZIndex sibling is drawn on top of a lower one regardless of
+	// where it sits in the slice. Ties keep their original relative order -
+	// this project's only ordering mechanism before this field existed.
+	// Purely a paint-order concept, same as CSS: it never affects layout -
+	// measure/stretch/wrap/position all still walk Children in its real,
+	// undisturbed order.
+	ZIndex int
+
+	Children []*Box
 
 	// GPUTexture, if set, makes this box render a plain image, scaled to fill its
 	// content box (Size minus Padding). It's a reference, not owned by the box -
@@ -1434,6 +1446,25 @@ func makeUI(font, bigFont *ttf.Font, happyFaceTexture *sdl.GPUTexture, happyFace
 	// justifyDemo stacks three rows of four identical-sized blocks, one per
 	// space-* LineAlign mode, so the different distribution patterns (and Gap
 	// acting as a spacing floor under all three) are directly comparable.
+	// zIndexDemo: three overlapping absolute-positioned squares, cascaded
+	// diagonally. Without ZIndex, paint order would just follow Children's
+	// array order (z-red first/bottommost, z-blue last/topmost). z-red is
+	// declared first but has the highest ZIndex (2), so it paints last and
+	// ends up fully on top despite that - directly demonstrating that paint
+	// order follows ZIndex, not array/declaration order.
+	zIndexDemo := &Box{
+		Name:    "zIndexDemo",
+		Color:   Color{R: 45, G: 45, B: 55, A: 255},
+		MinSize: Vec2i{X: 460, Y: 90},
+		MaxSize: Vec2i{X: 460, Y: 90},
+		Padding: Rect4i{Top: 8, Left: 8, Right: 8, Bottom: 8},
+		Children: []*Box{
+			{Name: "z-red", Color: Color{R: 220, G: 80, B: 80, A: 255}, MinSize: Vec2i{X: 60, Y: 60}, PositionMode: PositionAbsolute, Offset: Vec2i{X: 0, Y: 0}, ZIndex: 2},
+			{Name: "z-green", Color: Color{R: 90, G: 200, B: 120, A: 255}, MinSize: Vec2i{X: 60, Y: 60}, PositionMode: PositionAbsolute, Offset: Vec2i{X: 30, Y: 15}, ZIndex: 1},
+			{Name: "z-blue", Color: Color{R: 90, G: 140, B: 220, A: 255}, MinSize: Vec2i{X: 60, Y: 60}, PositionMode: PositionAbsolute, Offset: Vec2i{X: 60, Y: 30}, ZIndex: 0},
+		},
+	}
+
 	justifyDemo := &Box{
 		Name:       "justifyDemo",
 		Color:      Color{R: 45, G: 45, B: 55, A: 255},
@@ -1455,11 +1486,11 @@ func makeUI(font, bigFont *ttf.Font, happyFaceTexture *sdl.GPUTexture, happyFace
 		Name:     "root",
 		Color:    Color{R: 30, G: 30, B: 30, A: 255},
 		Flow:     FlowVertical,
-		MinSize:  Vec2i{X: 500, Y: 1382},
-		MaxSize:  Vec2i{X: 500, Y: 1382},
+		MinSize:  Vec2i{X: 500, Y: 1482},
+		MaxSize:  Vec2i{X: 500, Y: 1482},
 		Padding:  Rect4i{Top: 10, Bottom: 10, Left: 10, Right: 10},
 		Gap:      10,
-		Children: []*Box{paragraph, a, vScroll, hScroll, growDemo, shrinkDemo, pctDemo, alignSelfDemo, justifyDemo, marginDemo, baselineDemo},
+		Children: []*Box{paragraph, a, vScroll, hScroll, growDemo, shrinkDemo, pctDemo, alignSelfDemo, justifyDemo, marginDemo, baselineDemo, zIndexDemo},
 	}
 	return root
 }
@@ -1501,7 +1532,7 @@ func main() {
 	}
 	defer bigFont.Close()
 
-	ctx, err := NewGPUContext("Flexbox", 500, 1382)
+	ctx, err := NewGPUContext("Flexbox", 500, 1482)
 	if err != nil {
 		panic(err)
 	}
