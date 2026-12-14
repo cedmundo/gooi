@@ -1027,7 +1027,10 @@ func axisAlignOffset(align Alignment, size, childrenSize, padNear, padFar int) i
 	case AlignEnd:
 		return size - childrenSize - padFar
 	case AlignCenter:
-		return size/2 - childrenSize/2
+		// center within the content area, not the whole box, so unequal
+		// near/far padding is respected (same result as size/2 -
+		// childrenSize/2 when both paddings are equal)
+		return padNear + (size-padNear-padFar)/2 - childrenSize/2
 	default:
 		return padNear
 	}
