@@ -99,3 +99,54 @@ func TestFindScrollableAtMiss(t *testing.T) {
 		t.Fatalf("expected nil, got %s", found.Name)
 	}
 }
+
+// AlignCenter has to center within the content area (between the near and
+// far padding), like AlignStart/AlignEnd already respect padding - with
+// unequal padding on the two sides, centering on the whole box puts the
+// child off-center, or even on top of the padding.
+func TestCenterAlignRespectsAsymmetricPadding(t *testing.T) {
+	child := &Box{Name: "child", Size: Vec2i{X: 40, Y: 20}}
+	parent := &Box{
+		Name:       "parent",
+		Flow:       FlowHorizontal,
+		Size:       Vec2i{X: 200, Y: 100},
+		Padding:    Rect4i{Left: 100, Top: 40},
+		LineAlign:  AlignCenter,
+		CrossAlign: AlignCenter,
+		Children:   []*Box{child},
+	}
+	parent.measurePositionsPass()
+
+	// content area is x 100..200, y 40..100
+	if want := (Vec2i{X: 130, Y: 60}); child.Position != want {
+		t.Fatalf("flow child at %v, want %v", child.Position.String(), want.String())
+	}
+
+	abs := &Box{Name: "abs", Size: Vec2i{X: 40, Y: 20}, PositionMode: PositionAbsolute, AnchorX: AlignCenter, AnchorY: AlignCenter}
+	parent.Children = []*Box{abs}
+	parent.measurePositionsPass()
+	if want := (Vec2i{X: 130, Y: 60}); abs.Position != want {
+		t.Fatalf("absolute child at %v, want %v", abs.Position.String(), want.String())
+	}
+
+	wrapped := &Box{Name: "wrapped", Size: Vec2i{X: 40, Y: 20}}
+	parent.Overflow = OverflowWrap
+	parent.Children = []*Box{wrapped}
+	parent.measurePositionsPass()
+	if want := (Vec2i{X: 130, Y: 60}); wrapped.Position != want {
+		t.Fatalf("wrapped child at %v, want %v", wrapped.Position.String(), want.String())
+	}
+}
+
+// With equal padding on both sides AlignCenter must keep placing children
+// exactly where it always has.
+func TestCenterAlignSymmetricPaddingUnchanged(t *testing.T) {
+	for _, tc := range []struct{ size, child, pad int }{
+		{200, 40, 10}, {201, 40, 10}, {200, 41, 10}, {201, 41, 7}, {10, 5, 0}, {30, 50, 4},
+	} {
+		got := axisAlignOffset(AlignCenter, tc.size, tc.child, tc.pad, tc.pad)
+		if want := tc.size/2 - tc.child/2; got != want {
+			t.Errorf("axisAlignOffset(center, size=%d, child=%d, pad=%d) = %d, want %d", tc.size, tc.child, tc.pad, got, want)
+		}
+	}
+}
